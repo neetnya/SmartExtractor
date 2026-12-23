@@ -1,0 +1,1253 @@
+use crate::config::AppConfig;
+use crate::engine::sevenzip::{extract_with_7z, ExtractErrorKind, ExtractOutcome};
+use crate::engine::unrar::extract_with_unrar;
+use crate::engine::{
+    calc_speed, emit_progress, push_log, resolve_effective_codepage, resolve_output_dir,
+    AppLogEntry, QueueTask, TaskProgressEvent, TaskStatus, ToolStatus,
+};
+use crate::inspect::encoding::detect_zip_encoding;
+use crate::inspect::tree::{
+    filter_entries_for_listfile, inspect_archive_tree, ArchiveInspection,
+};
+use crate::password::matcher::{
+    build_password_chain, run_password_chain, ChainOutcome, PasswordCandidate,
+};
+use crate::password::store::{load_passwords, record_password_hit};
+use crate::paths::AppPaths;
+use crate::pipeline::flatten::{finalize_extracted_output, sanitize_windows_component};
+use crate::pipeline::nested::{compute_file_sha256, evaluate_nested_layer, NestedDecision};
+use crate::scanner::magic::ArchiveFormat;
+use crate::scanner::scan_input_paths;
+use crate::scanner::volumes::{prepare_virtual_volumes, VolumeAssemblyError, VolumeGroupInfo};
+use std::collections::HashSet;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+use tauri::{AppHandle, Emitter};
+use tokio::sync::{mpsc, Mutex, Semaphore};
+
+/// 临时工作目录守卫：Drop 时自动清理 `.se_tmp_w_*`
+struct WorkDirGuard(PathBuf);
+
+impl Drop for WorkDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct LayerInput {
+    path: PathBuf,
+    format: ArchiveFormat,
+    volume_group: Option<VolumeGroupInfo>,
+    codepage: Option<u32>,
+    initial_inspection: Option<ArchiveInspection>,
+    zip_eocd_comment: Option<String>,
+    file_size: u64,
+    explicit_password: Option<String>,
+    explicit_password_source: Option<String>,
+}
+
+enum LayerResult {
+    Success {
+        leaf_dir: PathBuf,
+        engine_used: String,
+        password_used: Option<String>,
+        password_source: Option<String>,
+        virtual_mode: Option<String>,
+        nested_layers_unpacked: usize,
+        stopped_for_game_reason: Option<String>,
+        filtered_file_count: Option<usize>,
+    },
+    PasswordRequired(String),
+    VolumeFallbackRequired(String),
+    Failed(String),
+}
+
+/// 阶段 3 完整调度管道：
+/// 1) 目标同卷短临时目录（防跨盘符 rename 失败 + 规避 CLI 长路径问题）
+/// 2) 乱名分卷零拷贝硬链接虚拟重组（源卷）+ 非 NTFS 降级拦截
+/// 3) 加密头状态机 + 5 级分层自动试密链（套娃层继承密码与新增 .txt 线索）
+/// 4) 迷你 WizTree UTF-8 `@listfile.txt` 过滤（真套娃外壳自动延后至最内层生效）
+/// 5) 聪明套娃递归（SHA-256 防自引用、`.tar.gz` 透明解包不耗深度、防误拆游戏本体）
+/// 6) 拍平借父目录防重名 / 面包屑空壳剥离 + Windows 非法字符清洗 + `\\?\` 长路径兜底
+/// 7) 全部层级成功后统一清理临时目录并按配置移入回收站
+#[allow(clippy::too_many_arguments)]
+pub async fn run_full_pipeline(
+    app: AppHandle,
+    paths: AppPaths,
+    tasks_store: Arc<Mutex<Vec<QueueTask>>>,
+    logs_store: Arc<Mutex<Vec<AppLogEntry>>>,
+    semaphore: Arc<Semaphore>,
+    task_id: String,
+    tools: ToolStatus,
+    config: AppConfig,
+) {
+    let _permit = match semaphore.acquire().await {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+
+    let task_snapshot = {
+        let mut guard = tasks_store.lock().await;
+        let Some(item) = guard.iter_mut().find(|t| t.id == task_id) else {
+            return;
+        };
+        item.status = TaskStatus::Extracting;
+        item.progress = 0;
+        item.speed_bps = 0;
+        item.inner_archives_detected.clear();
+        item.message = Some("准备解压管道...".to_string());
+        item.clone()
+    };
+
+    let original_archive_path = PathBuf::from(&task_snapshot.path);
+    let final_output_dir = resolve_output_dir(&task_snapshot, &config);
+    let final_output_str = final_output_dir.to_string_lossy().to_string();
+    let codepage = resolve_effective_codepage(&task_snapshot, &config);
+
+    push_log(
+        &app,
+        &logs_store,
+        "info",
+        "任务",
+        format!(
+            "开始处理「{}」→ 输出至 {}",
+            task_snapshot.file_name, final_output_str
+        ),
+    )
+    .await;
+
+    // 在目标输出同卷创建极短工作临时目录（确保最后 rename 原子移动且规避 CLI 长路径限制）
+    let work_parent = final_output_dir
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let short_id = &uuid::Uuid::new_v4().to_string()[..6];
+    let root_work_dir = work_parent.join(format!(".se_tmp_w_{short_id}"));
+    if let Err(e) = fs::create_dir_all(&root_work_dir) {
+        let msg = format!("创建目标卷临时工作目录失败: {e}");
+        push_log(&app, &logs_store, "error", "文件系统", msg.clone()).await;
+        emit_progress(
+            &app,
+            &tasks_store,
+            TaskProgressEvent {
+                id: task_id,
+                status: TaskStatus::Error,
+                progress: 0,
+                speed_bps: 0,
+                current_file: None,
+                engine_used: None,
+                output_dir: Some(final_output_str),
+                password_source: None,
+                message: Some(msg),
+            },
+        )
+        .await;
+        return;
+    }
+    let _work_guard = WorkDirGuard(root_work_dir.clone());
+
+    let manual_password_supplied = task_snapshot.password.is_some();
+    let mut visited_hashes: HashSet<String> = HashSet::new();
+    let mut inherited_passwords: Vec<String> = Vec::new();
+    if let Some(ref pwd) = task_snapshot.password {
+        inherited_passwords.push(pwd.clone());
+    }
+
+    let initial_layer = LayerInput {
+        path: original_archive_path.clone(),
+        format: task_snapshot.format,
+        volume_group: task_snapshot.volume_group.clone(),
+        codepage,
+        initial_inspection: if task_snapshot.inspection.inspected {
+            Some(task_snapshot.inspection.clone())
+        } else {
+            None
+        },
+        zip_eocd_comment: task_snapshot.encoding_detection.comment_preview.clone(),
+        file_size: task_snapshot.file_size,
+        explicit_password: task_snapshot.password.clone(),
+        explicit_password_source: task_snapshot.password_source.clone(),
+    };
+
+    let layer_res = execute_layer_recursive(
+        &app,
+        &paths,
+        &tasks_store,
+        &logs_store,
+        &task_id,
+        &task_snapshot,
+        &tools,
+        &config,
+        &root_work_dir,
+        initial_layer,
+        0,
+        &mut visited_hashes,
+        &mut inherited_passwords,
+    )
+    .await;
+
+    match layer_res {
+        LayerResult::PasswordRequired(msg) => {
+            push_log(
+                &app,
+                &logs_store,
+                "warn",
+                "试密",
+                format!("「{}」{msg}", task_snapshot.file_name),
+            )
+            .await;
+            emit_progress(
+                &app,
+                &tasks_store,
+                TaskProgressEvent {
+                    id: task_id,
+                    status: TaskStatus::PasswordRequired,
+                    progress: 0,
+                    speed_bps: 0,
+                    current_file: None,
+                    engine_used: None,
+                    output_dir: Some(final_output_str),
+                    password_source: None,
+                    message: Some(msg),
+                },
+            )
+            .await;
+        }
+        LayerResult::VolumeFallbackRequired(msg) => {
+            push_log(
+                &app,
+                &logs_store,
+                "warn",
+                "分卷",
+                format!("「{}」硬链接受限：{msg}", task_snapshot.file_name),
+            )
+            .await;
+            emit_progress(
+                &app,
+                &tasks_store,
+                TaskProgressEvent {
+                    id: task_id,
+                    status: TaskStatus::VolumeFallbackRequired,
+                    progress: 0,
+                    speed_bps: 0,
+                    current_file: None,
+                    engine_used: None,
+                    output_dir: Some(final_output_str),
+                    password_source: None,
+                    message: Some(msg),
+                },
+            )
+            .await;
+        }
+        LayerResult::Failed(msg) => {
+            push_log(
+                &app,
+                &logs_store,
+                "error",
+                "解压",
+                format!("「{}」失败：{msg}", task_snapshot.file_name),
+            )
+            .await;
+            emit_progress(
+                &app,
+                &tasks_store,
+                TaskProgressEvent {
+                    id: task_id,
+                    status: TaskStatus::Error,
+                    progress: 0,
+                    speed_bps: 0,
+                    current_file: None,
+                    engine_used: None,
+                    output_dir: Some(final_output_str),
+                    password_source: None,
+                    message: Some(msg),
+                },
+            )
+            .await;
+        }
+        LayerResult::Success {
+            leaf_dir,
+            engine_used,
+            password_used,
+            password_source,
+            virtual_mode,
+            nested_layers_unpacked,
+            stopped_for_game_reason,
+            filtered_file_count,
+        } => {
+            // 最终整理：拍平借父目录防重名 / 剥离单链空壳 + Windows 路径清洗
+            let fallback_name = task_snapshot
+                .custom_output_name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(sanitize_windows_component)
+                .unwrap_or_else(|| {
+                    final_output_dir
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "extracted".to_string())
+                });
+
+            let strip_depth = if task_snapshot.flatten_output {
+                0
+            } else {
+                task_snapshot.inspection.breadcrumb.segments.len()
+            };
+
+            let finalize_res = tokio::task::spawn_blocking({
+                let leaf_c = leaf_dir.clone();
+                let out_c = final_output_dir.clone();
+                let flatten = task_snapshot.flatten_output;
+                move || {
+                    finalize_extracted_output(
+                        &leaf_c,
+                        &out_c,
+                        flatten,
+                        strip_depth,
+                        &fallback_name,
+                    )
+                }
+            })
+            .await;
+
+            let fin_stats = match finalize_res {
+                Ok(Ok(stats)) => stats,
+                Ok(Err(e)) => {
+                    push_log(&app, &logs_store, "error", "整理", e.clone()).await;
+                    emit_progress(
+                        &app,
+                        &tasks_store,
+                        TaskProgressEvent {
+                            id: task_id,
+                            status: TaskStatus::Error,
+                            progress: 0,
+                            speed_bps: 0,
+                            current_file: None,
+                            engine_used: Some(engine_used),
+                            output_dir: Some(final_output_str),
+                            password_source,
+                            message: Some(e),
+                        },
+                    )
+                    .await;
+                    return;
+                }
+                Err(e) => {
+                    let msg = format!("整理输出线程异常: {e}");
+                    emit_progress(
+                        &app,
+                        &tasks_store,
+                        TaskProgressEvent {
+                            id: task_id,
+                            status: TaskStatus::Error,
+                            progress: 0,
+                            speed_bps: 0,
+                            current_file: None,
+                            engine_used: Some(engine_used),
+                            output_dir: Some(final_output_str),
+                            password_source,
+                            message: Some(msg),
+                        },
+                    )
+                    .await;
+                    return;
+                }
+            };
+
+            // 若因防误拆游戏本体停下，重新扫描最终目录里的真实子包路径，供 UI 一键手动加入队列
+            let mut detected_inner_final: Vec<String> = Vec::new();
+            if stopped_for_game_reason.is_some() {
+                let out_c = final_output_dir.clone();
+                if let Ok(found) = tokio::task::spawn_blocking(move || scan_input_paths(&[out_c])).await {
+                    detected_inner_final = found
+                        .into_iter()
+                        .map(|a| a.path.to_string_lossy().to_string())
+                        .collect();
+                }
+            }
+
+            // 手动输对密码自动入库
+            if manual_password_supplied {
+                if let Some(ref pwd) = password_used {
+                    if config.auto_save_password {
+                        if let Ok(updated_book) =
+                            record_password_hit(&paths, pwd, &task_snapshot.file_name, true)
+                        {
+                            let _ = app.emit("passwords-updated", updated_book);
+                        }
+                    }
+                }
+            }
+
+            // 所有层级均成功并移入最终目录后，才处理最外层原压缩包（回收站）
+            let mut tags = Vec::new();
+            if let Some(ref src) = password_source {
+                tags.push(format!("密码: {src}"));
+            }
+            if let Some(ref vm) = virtual_mode {
+                if vm == "hardlink" {
+                    tags.push("硬链接重组".to_string());
+                } else if vm == "copy_temp" {
+                    tags.push("临时复制重组".to_string());
+                }
+            }
+            if nested_layers_unpacked > 0 {
+                tags.push(format!("自动解套娃 {} 层", nested_layers_unpacked));
+            }
+            if let Some(fc) = filtered_file_count {
+                tags.push(format!("过滤仅解 {} 个文件", fc));
+            }
+            if task_snapshot.flatten_output {
+                tags.push(format!(
+                    "已拍平 {} 个文件（重命名 {}）",
+                    fin_stats.moved_files, fin_stats.renamed_files
+                ));
+            } else if fin_stats.stripped_shell_layers > 0 {
+                tags.push(format!("剥离 {} 层空壳", fin_stats.stripped_shell_layers));
+            }
+            if let Some(ref stop_reason) = stopped_for_game_reason {
+                tags.push(format!("含子包已停拆"));
+                push_log(
+                    &app,
+                    &logs_store,
+                    "warn",
+                    "套娃",
+                    format!(
+                        "「{}」{}（检测到 {} 个子包，可点击手动解压）",
+                        task_snapshot.file_name,
+                        stop_reason,
+                        detected_inner_final.len()
+                    ),
+                )
+                .await;
+            }
+            if config.after_extract_action == "trash" {
+                let mut to_trash = vec![original_archive_path.clone()];
+                for v in &task_snapshot.companion_volumes {
+                    to_trash.push(PathBuf::from(v));
+                }
+                if let Err(e) = trash::delete_all(&to_trash) {
+                    tags.push(format!("回收站失败: {e}"));
+                } else {
+                    tags.push("原包已入回收站".to_string());
+                }
+            }
+
+            let final_msg = if tags.is_empty() {
+                format!("解压完成（{} 个文件）", fin_stats.moved_files)
+            } else {
+                format!("解压完成（{}）", tags.join(" · "))
+            };
+
+            // 更新任务内子包列表并通知前端
+            if !detected_inner_final.is_empty() {
+                let mut guard = tasks_store.lock().await;
+                if let Some(item) = guard.iter_mut().find(|t| t.id == task_id) {
+                    item.inner_archives_detected = detected_inner_final;
+                    let _ = app.emit("task-updated", item.clone());
+                }
+            }
+
+            push_log(
+                &app,
+                &logs_store,
+                "success",
+                "完成",
+                format!("「{}」{} [{}]", task_snapshot.file_name, final_msg, engine_used),
+            )
+            .await;
+
+            emit_progress(
+                &app,
+                &tasks_store,
+                TaskProgressEvent {
+                    id: task_id,
+                    status: TaskStatus::Done,
+                    progress: 100,
+                    speed_bps: 0,
+                    current_file: None,
+                    engine_used: Some(engine_used),
+                    output_dir: Some(final_output_str),
+                    password_source,
+                    message: Some(final_msg),
+                },
+            )
+            .await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_layer_recursive<'a>(
+    app: &'a AppHandle,
+    paths: &'a AppPaths,
+    tasks_store: &'a Arc<Mutex<Vec<QueueTask>>>,
+    logs_store: &'a Arc<Mutex<Vec<AppLogEntry>>>,
+    task_id: &'a str,
+    task_snapshot: &'a QueueTask,
+    tools: &'a ToolStatus,
+    config: &'a AppConfig,
+    root_work_dir: &'a Path,
+    layer: LayerInput,
+    depth: usize,
+    visited_hashes: &'a mut HashSet<String>,
+    inherited_passwords: &'a mut Vec<String>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = LayerResult> + Send + 'a>> {
+    Box::pin(async move {
+        // 1. SHA-256 自引用防死循环校验
+        let hash_path = layer.path.clone();
+        if let Ok(Ok(sha)) = tokio::task::spawn_blocking(move || compute_file_sha256(&hash_path)).await {
+            if !visited_hashes.insert(sha) {
+                push_log(
+                    app,
+                    logs_store,
+                    "warn",
+                    "套娃",
+                    format!(
+                        "检测到自引用重复压缩包 SHA-256，已中止递归防死循环：{}",
+                        layer.path.display()
+                    ),
+                )
+                .await;
+                return LayerResult::Failed("检测到套娃自引用死循环，已安全中止".to_string());
+            }
+        }
+
+        // 2. 乱名分卷零拷贝硬链接虚拟重组
+        let volume_guard = if let Some(ref vg) = layer.volume_group {
+            if vg.needs_virtual_assembly && vg.ordered_paths.len() > 1 {
+                let ordered: Vec<PathBuf> = vg.ordered_paths.iter().map(PathBuf::from).collect();
+                match prepare_virtual_volumes(&ordered, layer.format, &vg.fallback_strategy) {
+                    Ok(guard) => {
+                        push_log(
+                            app,
+                            logs_store,
+                            "info",
+                            "分卷",
+                            format!(
+                                "虚拟分卷重组成功（方式: {}，共 {} 卷）",
+                                guard.mode_used,
+                                ordered.len()
+                            ),
+                        )
+                        .await;
+                        Some(guard)
+                    }
+                    Err(VolumeAssemblyError::HardLinkUnsupported(reason)) => {
+                        return LayerResult::VolumeFallbackRequired(reason);
+                    }
+                    Err(VolumeAssemblyError::Io(reason)) => {
+                        return LayerResult::Failed(reason);
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let effective_path = volume_guard
+            .as_ref()
+            .map(|g| g.entry_archive_path.clone())
+            .unwrap_or_else(|| layer.path.clone());
+        let virtual_mode = volume_guard.as_ref().map(|g| g.mode_used.clone());
+
+        let has_7z = tools.sevenzip_path.as_deref().map(PathBuf::from);
+        let has_unrar = tools.unrar_path.as_deref().map(PathBuf::from);
+
+        // 3. 预读目录树与加密状态
+        let mut inspection = match layer.initial_inspection {
+            Some(insp) => insp,
+            None => {
+                let sz_c = has_7z.clone();
+                let unrar_c = has_unrar.clone();
+                let eff_c = effective_path.clone();
+                let fmt = layer.format;
+                let supports_mcp = tools.sevenzip_supports_mcp;
+                let zip_cmt = layer.zip_eocd_comment.clone();
+                let pwd_c = layer.explicit_password.clone();
+                let cp = layer.codepage;
+
+                tokio::task::spawn_blocking(move || {
+                    inspect_archive_tree(
+                        sz_c.as_deref(),
+                        supports_mcp,
+                        unrar_c.as_deref(),
+                        &eff_c,
+                        fmt,
+                        cp,
+                        pwd_c.as_deref(),
+                        zip_cmt.as_deref(),
+                    )
+                })
+                .await
+                .unwrap_or_default()
+            }
+        };
+
+        // 4. 分层自动试密链（内层自动继承上层命中密码、包名与新增 .txt 线索）
+        let mut active_password = layer.explicit_password.clone();
+        let mut active_password_source = layer.explicit_password_source.clone();
+
+        if (inspection.header_encrypted || inspection.content_encrypted) && active_password.is_none()
+        {
+            let book = load_passwords(paths).unwrap_or_default();
+            let mut candidates: Vec<PasswordCandidate> = Vec::new();
+            let mut seen_cands = HashSet::new();
+
+            // 优先尝试上层继承的密码与外层 .txt 新线索
+            for inh in inherited_passwords.iter() {
+                let t = inh.trim();
+                if !t.is_empty() && seen_cands.insert(t.to_string()) {
+                    candidates.push(PasswordCandidate {
+                        value: t.to_string(),
+                        source_label: if depth > 0 {
+                            "继承上层/外层线索".to_string()
+                        } else {
+                            "预设密码".to_string()
+                        },
+                        from_book: false,
+                    });
+                }
+            }
+
+            for c in build_password_chain(
+                &layer.path,
+                &inspection.comment.password_candidates,
+                config.try_sidecar_txt,
+                &book,
+            ) {
+                if seen_cands.insert(c.value.clone()) {
+                    candidates.push(c);
+                }
+            }
+
+            if candidates.is_empty() {
+                return LayerResult::PasswordRequired("检测到加密压缩包，请输入解压密码".to_string());
+            }
+
+            let (probe_tx, mut probe_rx) = mpsc::unbounded_channel::<TaskProgressEvent>();
+            let app_p = app.clone();
+            let store_p = tasks_store.clone();
+            let probe_drain = tokio::spawn(async move {
+                while let Some(evt) = probe_rx.recv().await {
+                    emit_progress(&app_p, &store_p, evt).await;
+                }
+            });
+
+            let outcome = run_password_chain(
+                &candidates,
+                has_7z.as_deref(),
+                tools.sevenzip_supports_mcp,
+                has_unrar.as_deref(),
+                &effective_path,
+                layer.format,
+                layer.codepage,
+                inspection.header_encrypted,
+                inspection.probe_file.as_deref(),
+                |cur, total, source| {
+                    let _ = probe_tx.send(TaskProgressEvent {
+                        id: task_id.to_string(),
+                        status: TaskStatus::ProbingPassword,
+                        progress: ((cur * 100) / total.max(1)).min(99) as u8,
+                        speed_bps: 0,
+                        current_file: None,
+                        engine_used: None,
+                        output_dir: None,
+                        password_source: None,
+                        message: Some(format!(
+                            "{}试密 [{cur}/{total}]：{source}",
+                            if depth > 0 {
+                                format!("套娃第{depth}层 ")
+                            } else {
+                                String::new()
+                            }
+                        )),
+                    });
+                },
+            )
+            .await;
+
+            drop(probe_tx);
+            let _ = probe_drain.await;
+
+            match outcome {
+                ChainOutcome::Matched {
+                    password,
+                    source_label,
+                    from_book,
+                } => {
+                    push_log(
+                        app,
+                        logs_store,
+                        "success",
+                        "试密",
+                        format!(
+                            "「{}」命中密码（来源：{}）",
+                            layer
+                                .path
+                                .file_name()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_default(),
+                            source_label
+                        ),
+                    )
+                    .await;
+
+                    if !inherited_passwords.contains(&password) {
+                        inherited_passwords.insert(0, password.clone());
+                    }
+                    active_password = Some(password.clone());
+                    active_password_source = Some(source_label.clone());
+
+                    if from_book || config.auto_save_password {
+                        if let Ok(updated_book) = record_password_hit(
+                            paths,
+                            &password,
+                            &task_snapshot.file_name,
+                            config.auto_save_password,
+                        ) {
+                            let _ = app.emit("passwords-updated", updated_book);
+                        }
+                    }
+
+                    // 加密头解锁后补跑目录树、WizTree 与面包屑解析
+                    if inspection.header_encrypted {
+                        let sz_c = has_7z.clone();
+                        let unrar_c = has_unrar.clone();
+                        let eff_c = effective_path.clone();
+                        let fmt = layer.format;
+                        let supports_mcp = tools.sevenzip_supports_mcp;
+                        let zip_cmt = layer.zip_eocd_comment.clone();
+                        let pwd_c = password.clone();
+                        let cp = layer.codepage;
+
+                        if let Ok(unlocked_insp) = tokio::task::spawn_blocking(move || {
+                            inspect_archive_tree(
+                                sz_c.as_deref(),
+                                supports_mcp,
+                                unrar_c.as_deref(),
+                                &eff_c,
+                                fmt,
+                                cp,
+                                Some(&pwd_c),
+                                zip_cmt.as_deref(),
+                            )
+                        })
+                        .await
+                        {
+                            inspection = unlocked_insp.clone();
+                            if depth == 0 {
+                                let mut guard = tasks_store.lock().await;
+                                if let Some(item) = guard.iter_mut().find(|t| t.id == task_id) {
+                                    item.inspection = unlocked_insp;
+                                    item.password = Some(password);
+                                    item.password_source = Some(source_label);
+                                    let _ = app.emit("task-updated", item.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                ChainOutcome::NotFound { tried_count } => {
+                    return LayerResult::PasswordRequired(format!(
+                        "已自动尝试 {tried_count} 个候选密码均未命中，请输入密码"
+                    ));
+                }
+                ChainOutcome::ArchiveBroken(reason) => {
+                    return LayerResult::Failed(reason);
+                }
+            }
+        }
+
+        // 5. 迷你 WizTree 过滤决策：若当前包为真套娃外壳，延后过滤至最内层生效；否则生成 UTF-8 @listfile.txt
+        let mut listfile_path: Option<PathBuf> = None;
+        let mut filtered_file_count: Option<usize> = None;
+
+        let defer_filter_for_nested = config.smart_nested
+            && depth < config.max_nested_depth
+            && inspection.is_likely_nested_shell;
+
+        if defer_filter_for_nested {
+            push_log(
+                app,
+                logs_store,
+                "info",
+                "过滤",
+                "检测到真套娃外壳，WizTree 类型过滤自动延后至最内层生效".to_string(),
+            )
+            .await;
+        } else if !inspection.entries.is_empty() {
+            if let Some(matched) = filter_entries_for_listfile(
+                &inspection.entries,
+                &task_snapshot.selected_categories,
+                &task_snapshot.exclude_patterns,
+            ) {
+                if matched.is_empty() {
+                    let empty_dir =
+                        root_work_dir.join(format!("l{}_{}", depth, &uuid::Uuid::new_v4().to_string()[..4]));
+                    let _ = fs::create_dir_all(&empty_dir);
+                    push_log(
+                        app,
+                        logs_store,
+                        "warn",
+                        "过滤",
+                        "WizTree 过滤规则未匹配任何文件，已跳过落盘".to_string(),
+                    )
+                    .await;
+                    return LayerResult::Success {
+                        leaf_dir: empty_dir,
+                        engine_used: "Filtered (0)".to_string(),
+                        password_used: active_password,
+                        password_source: active_password_source,
+                        virtual_mode,
+                        nested_layers_unpacked: depth,
+                        stopped_for_game_reason: None,
+                        filtered_file_count: Some(0),
+                    };
+                }
+                let lf = root_work_dir
+                    .join(format!("lf_{}_{}.txt", depth, &uuid::Uuid::new_v4().to_string()[..4]));
+                if let Ok(mut f) = fs::File::create(&lf) {
+                    for p in &matched {
+                        let _ = writeln!(f, "{p}");
+                    }
+                    filtered_file_count = Some(matched.len());
+                    listfile_path = Some(lf);
+                    push_log(
+                        app,
+                        logs_store,
+                        "info",
+                        "过滤",
+                        format!(
+                            "应用迷你 WizTree 过滤：仅解压 {}/{} 个选中文件（未勾选不落盘）",
+                            matched.len(),
+                            inspection.file_count
+                        ),
+                    )
+                    .await;
+                }
+            }
+        }
+
+        // 6. 执行当前层解压（严格 FIFO mpsc 通道，绝不出现 100% 转圈竞态）
+        let layer_out_dir =
+            root_work_dir.join(format!("l{}_{}", depth, &uuid::Uuid::new_v4().to_string()[..4]));
+        if let Err(e) = fs::create_dir_all(&layer_out_dir) {
+            return LayerResult::Failed(format!("创建解压临时层目录失败: {e}"));
+        }
+
+        let started_at = Instant::now();
+        let total_size = layer.file_size;
+
+        let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<TaskProgressEvent>();
+        let app_d = app.clone();
+        let store_d = tasks_store.clone();
+        let drain_handle = tokio::spawn(async move {
+            while let Some(evt) = prog_rx.recv().await {
+                emit_progress(&app_d, &store_d, evt).await;
+            }
+        });
+
+        let layer_prefix = if depth > 0 {
+            format!("套娃第 {depth} 层解压中...")
+        } else {
+            "正在解压...".to_string()
+        };
+        let _ = prog_tx.send(TaskProgressEvent {
+            id: task_id.to_string(),
+            status: TaskStatus::Extracting,
+            progress: 0,
+            speed_bps: 0,
+            current_file: None,
+            engine_used: None,
+            output_dir: None,
+            password_source: active_password_source.clone(),
+            message: Some(layer_prefix),
+        });
+
+        let prefer_unrar = layer.format.is_rar() && config.rar_use_unrar;
+        let lf_ref = listfile_path.as_deref();
+
+        let outcome: ExtractOutcome = if prefer_unrar {
+            if let Some(ref unrar_exe) = has_unrar {
+                extract_with_unrar(
+                    unrar_exe,
+                    &effective_path,
+                    &layer_out_dir,
+                    active_password.as_deref(),
+                    false,
+                    lf_ref,
+                    |upd| {
+                        let speed = calc_speed(total_size, upd.percent, started_at);
+                        let _ = prog_tx.send(TaskProgressEvent {
+                            id: task_id.to_string(),
+                            status: TaskStatus::Extracting,
+                            progress: upd.percent,
+                            speed_bps: speed,
+                            current_file: upd.current_file,
+                            engine_used: Some("UnRAR".to_string()),
+                            output_dir: None,
+                            password_source: active_password_source.clone(),
+                            message: None,
+                        });
+                    },
+                )
+                .await
+            } else {
+                ExtractOutcome {
+                    success: false,
+                    error_kind: Some(ExtractErrorKind::ProcessFailed),
+                    message: "未找到 UnRAR.exe".to_string(),
+                    engine_used: "UnRAR".to_string(),
+                }
+            }
+        } else if let Some(ref sz_exe) = has_7z {
+            let primary = extract_with_7z(
+                sz_exe,
+                tools.sevenzip_supports_mcp,
+                &effective_path,
+                layer.format,
+                &layer_out_dir,
+                active_password.as_deref(),
+                layer.codepage,
+                lf_ref,
+                |upd| {
+                    let speed = calc_speed(total_size, upd.percent, started_at);
+                    let _ = prog_tx.send(TaskProgressEvent {
+                        id: task_id.to_string(),
+                        status: TaskStatus::Extracting,
+                        progress: upd.percent,
+                        speed_bps: speed,
+                        current_file: upd.current_file,
+                        engine_used: Some("7z".to_string()),
+                        output_dir: None,
+                        password_source: active_password_source.clone(),
+                        message: None,
+                    });
+                },
+            )
+            .await;
+
+            if !primary.success
+                && layer.format.is_rar()
+                && primary.error_kind != Some(ExtractErrorKind::WrongPassword)
+            {
+                if let Some(ref unrar_exe) = has_unrar {
+                    push_log(
+                        app,
+                        logs_store,
+                        "warn",
+                        "引擎",
+                        "7z 解压 RAR 失败，自动切换 UnRAR fallback 重试".to_string(),
+                    )
+                    .await;
+                    extract_with_unrar(
+                        unrar_exe,
+                        &effective_path,
+                        &layer_out_dir,
+                        active_password.as_deref(),
+                        true,
+                        lf_ref,
+                        |upd| {
+                            let speed = calc_speed(total_size, upd.percent, started_at);
+                            let _ = prog_tx.send(TaskProgressEvent {
+                                id: task_id.to_string(),
+                                status: TaskStatus::Extracting,
+                                progress: upd.percent,
+                                speed_bps: speed,
+                                current_file: upd.current_file,
+                                engine_used: Some("UnRAR (Fallback)".to_string()),
+                                output_dir: None,
+                                password_source: active_password_source.clone(),
+                                message: None,
+                            });
+                        },
+                    )
+                    .await
+                } else {
+                    primary
+                }
+            } else {
+                primary
+            }
+        } else if layer.format.is_rar() {
+            if let Some(ref unrar_exe) = has_unrar {
+                extract_with_unrar(
+                    unrar_exe,
+                    &effective_path,
+                    &layer_out_dir,
+                    active_password.as_deref(),
+                    true,
+                    lf_ref,
+                    |upd| {
+                        let speed = calc_speed(total_size, upd.percent, started_at);
+                        let _ = prog_tx.send(TaskProgressEvent {
+                            id: task_id.to_string(),
+                            status: TaskStatus::Extracting,
+                            progress: upd.percent,
+                            speed_bps: speed,
+                            current_file: upd.current_file,
+                            engine_used: Some("UnRAR".to_string()),
+                            output_dir: None,
+                            password_source: active_password_source.clone(),
+                            message: None,
+                        });
+                    },
+                )
+                .await
+            } else {
+                ExtractOutcome {
+                    success: false,
+                    error_kind: Some(ExtractErrorKind::ProcessFailed),
+                    message: "未检测到 7z.exe 或 UnRAR.exe".to_string(),
+                    engine_used: "None".to_string(),
+                }
+            }
+        } else {
+            ExtractOutcome {
+                success: false,
+                error_kind: Some(ExtractErrorKind::ProcessFailed),
+                message: "未检测到 7z.exe，请放入 tools/ 目录或安装 7-Zip".to_string(),
+                engine_used: "None".to_string(),
+            }
+        };
+
+        // 排空进度通道再继续后续流程（彻底避免状态覆盖竞态）
+        drop(prog_tx);
+        let _ = drain_handle.await;
+        if let Some(lf) = listfile_path {
+            let _ = fs::remove_file(lf);
+        }
+        drop(volume_guard);
+
+        if !outcome.success {
+            if outcome.error_kind == Some(ExtractErrorKind::WrongPassword) {
+                return LayerResult::PasswordRequired(outcome.message);
+            }
+            return LayerResult::Failed(outcome.message);
+        }
+
+        // 7. 聪明套娃递归判定（仅扫描本次新产生的临时目录产物）
+        let decision = tokio::task::spawn_blocking({
+            let dir_c = layer_out_dir.clone();
+            let fmt = layer.format;
+            move || evaluate_nested_layer(&dir_c, fmt)
+        })
+        .await
+        .unwrap_or(NestedDecision::LeafContent);
+
+        match decision {
+            NestedDecision::UnwrapTransparentTar(tar_path) => {
+                push_log(
+                    app,
+                    logs_store,
+                    "info",
+                    "套娃",
+                    "检测到组合归档 (.tar.*)，自动透明展开内层 .tar（不消耗套娃深度配额）"
+                        .to_string(),
+                )
+                .await;
+                let tar_size = fs::metadata(&tar_path).map(|m| m.len()).unwrap_or(0);
+                let next_layer = LayerInput {
+                    path: tar_path,
+                    format: ArchiveFormat::Tar,
+                    volume_group: None,
+                    codepage: layer.codepage,
+                    initial_inspection: None,
+                    zip_eocd_comment: None,
+                    file_size: tar_size,
+                    explicit_password: None,
+                    explicit_password_source: None,
+                };
+                execute_layer_recursive(
+                    app,
+                    paths,
+                    tasks_store,
+                    logs_store,
+                    task_id,
+                    task_snapshot,
+                    tools,
+                    config,
+                    root_work_dir,
+                    next_layer,
+                    depth, // 组合 .tar.* 不增加 depth
+                    visited_hashes,
+                    inherited_passwords,
+                )
+                .await
+            }
+            NestedDecision::AutoRecurse {
+                archives,
+                extra_txt_passwords,
+            } if config.smart_nested && depth < config.max_nested_depth => {
+                // 将外层新解出的 .txt 线索追加到继承密码列表
+                for p in extra_txt_passwords {
+                    if !inherited_passwords.contains(&p) {
+                        inherited_passwords.push(p);
+                    }
+                }
+                if let Some(stem) = layer.path.file_stem().and_then(|s| s.to_str()) {
+                    let s = stem.to_string();
+                    if !inherited_passwords.contains(&s) {
+                        inherited_passwords.push(s);
+                    }
+                }
+
+                push_log(
+                    app,
+                    logs_store,
+                    "info",
+                    "套娃",
+                    format!(
+                        "聪明套娃第 {} 层：识别到 {} 个内层压缩包，自动继续递归解压",
+                        depth + 1,
+                        archives.len()
+                    ),
+                )
+                .await;
+
+                // 单个内层包直接递归；多个内层子包依次解出并汇总到统一 leaf 目录
+                let aggregate_dir = if archives.len() > 1 {
+                    let d = root_work_dir
+                        .join(format!("agg_{}_{}", depth + 1, &uuid::Uuid::new_v4().to_string()[..4]));
+                    let _ = fs::create_dir_all(&d);
+                    Some(d)
+                } else {
+                    None
+                };
+
+                let mut last_engine = outcome.engine_used.clone();
+                let mut last_pwd = active_password.clone();
+                let mut last_pwd_src = active_password_source.clone();
+                let mut max_nested = depth + 1;
+                let mut stop_reason_any = None;
+                let mut total_filtered: Option<usize> = None;
+
+                for inner in archives {
+                    let inner_enc = if inner.format.is_zip() {
+                        detect_zip_encoding(&inner.path, config.prefer_cp932).ok()
+                    } else {
+                        None
+                    };
+                    let inner_cp = inner_enc.as_ref().and_then(|e| e.codepage);
+                    let inner_cmt = inner_enc.and_then(|e| e.comment_preview);
+
+                    let next_layer = LayerInput {
+                        path: inner.path.clone(),
+                        format: inner.format,
+                        volume_group: inner.volume_group.clone(),
+                        codepage: inner_cp,
+                        initial_inspection: None,
+                        zip_eocd_comment: inner_cmt,
+                        file_size: inner.file_size,
+                        explicit_password: None,
+                        explicit_password_source: None,
+                    };
+
+                    let sub_res = execute_layer_recursive(
+                        app,
+                        paths,
+                        tasks_store,
+                        logs_store,
+                        task_id,
+                        task_snapshot,
+                        tools,
+                        config,
+                        root_work_dir,
+                        next_layer,
+                        depth + 1,
+                        visited_hashes,
+                        inherited_passwords,
+                    )
+                    .await;
+
+                    match sub_res {
+                        LayerResult::Success {
+                            leaf_dir,
+                            engine_used,
+                            password_used,
+                            password_source,
+                            nested_layers_unpacked,
+                            stopped_for_game_reason,
+                            filtered_file_count,
+                            ..
+                        } => {
+                            last_engine = engine_used;
+                            if password_used.is_some() {
+                                last_pwd = password_used;
+                                last_pwd_src = password_source;
+                            }
+                            max_nested = max_nested.max(nested_layers_unpacked);
+                            if stopped_for_game_reason.is_some() {
+                                stop_reason_any = stopped_for_game_reason;
+                            }
+                            if let Some(fc) = filtered_file_count {
+                                total_filtered = Some(total_filtered.unwrap_or(0) + fc);
+                            }
+
+                            if let Some(ref agg) = aggregate_dir {
+                                let sub_name = sanitize_windows_component(
+                                    inner
+                                        .path
+                                        .file_stem()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("part"),
+                                );
+                                let sub_dst = agg.join(sub_name);
+                                let _ = finalize_extracted_output(&leaf_dir, &sub_dst, false, 1, "sub");
+                            } else {
+                                return LayerResult::Success {
+                                    leaf_dir,
+                                    engine_used: last_engine,
+                                    password_used: last_pwd,
+                                    password_source: last_pwd_src,
+                                    virtual_mode,
+                                    nested_layers_unpacked: max_nested,
+                                    stopped_for_game_reason: stop_reason_any,
+                                    filtered_file_count: total_filtered,
+                                };
+                            }
+                        }
+                        other => return other,
+                    }
+                }
+
+                LayerResult::Success {
+                    leaf_dir: aggregate_dir.unwrap_or(layer_out_dir),
+                    engine_used: last_engine,
+                    password_used: last_pwd,
+                    password_source: last_pwd_src,
+                    virtual_mode,
+                    nested_layers_unpacked: max_nested,
+                    stopped_for_game_reason: stop_reason_any,
+                    filtered_file_count: total_filtered,
+                }
+            }
+            NestedDecision::StopWithInnerArchives { reason, .. } => LayerResult::Success {
+                leaf_dir: layer_out_dir,
+                engine_used: outcome.engine_used,
+                password_used: active_password,
+                password_source: active_password_source,
+                virtual_mode,
+                nested_layers_unpacked: depth,
+                stopped_for_game_reason: Some(reason),
+                filtered_file_count,
+            },
+            _ => LayerResult::Success {
+                leaf_dir: layer_out_dir,
+                engine_used: outcome.engine_used,
+                password_used: active_password,
+                password_source: active_password_source,
+                virtual_mode,
+                nested_layers_unpacked: depth,
+                stopped_for_game_reason: None,
+                filtered_file_count,
+            },
+        }
+    })
+}
