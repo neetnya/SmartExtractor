@@ -67,9 +67,9 @@ export const QueueTable: React.FC<QueueTableProps> = ({
           <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-indigo-500/15 text-indigo-400 ring-1 ring-indigo-500/30">
             <FileArchive className="h-7 w-7" />
           </div>
-          <h2 className="text-base font-semibold text-slate-100">拖入压缩包或文件夹到此处</h2>
-          <p className="mt-2 text-xs leading-relaxed text-slate-400">
-            支持魔数识包、Shift-JIS / GBK 自动转码、注释密码高亮与 5 级试密链、乱名分卷硬链接重组、迷你 WizTree 过滤、面包屑拼名、拍平防重名与聪明套娃递归。
+          <h2 className="text-base font-semibold text-slate-100">拖入压缩包或文件夹</h2>
+          <p className="mt-1.5 text-xs text-slate-400">
+            支持 ZIP / 7Z / RAR / 分卷 / 加密包与伪装包
           </p>
           <div className="mt-6 flex items-center gap-3">
             <button
@@ -95,15 +95,22 @@ export const QueueTable: React.FC<QueueTableProps> = ({
   }
 
   return (
-    <div className="h-full overflow-y-auto">
-      <table className="w-full border-collapse text-left text-xs">
+    <div className="h-full overflow-y-auto overflow-x-hidden">
+      <table className="w-full table-fixed border-collapse text-left text-xs">
+        <colgroup>
+          <col className="w-auto" />
+          <col className="w-[132px]" />
+          <col className="w-[74px]" />
+          <col className="w-[236px]" />
+          <col className="w-[72px]" />
+        </colgroup>
         <thead className="sticky top-0 z-10 border-b border-slate-800 bg-slate-950/95 text-[11px] font-medium text-slate-400 backdrop-blur">
           <tr>
-            <th className="py-2.5 pl-4 pr-2">文件 / 特征 / 过滤与命名</th>
-            <th className="w-36 px-2 py-2.5">编码</th>
-            <th className="w-24 px-2 py-2.5 text-right">体积</th>
-            <th className="w-52 px-2 py-2.5">状态 / 进度</th>
-            <th className="w-24 py-2.5 pl-2 pr-4 text-right">操作</th>
+            <th className="py-2.5 pl-4 pr-2">文件</th>
+            <th className="px-2 py-2.5 whitespace-nowrap">编码</th>
+            <th className="px-2 py-2.5 text-right whitespace-nowrap">体积</th>
+            <th className="px-2 py-2.5 whitespace-nowrap">状态</th>
+            <th className="py-2.5 pl-2 pr-4 text-right whitespace-nowrap">操作</th>
           </tr>
         </thead>
         <tbody className="divide-y divide-slate-800/60">
@@ -125,12 +132,12 @@ export const QueueTable: React.FC<QueueTableProps> = ({
                   isSelected ? "bg-indigo-500/12" : "hover:bg-slate-900/70"
                 }`}
               >
-                <td className="max-w-[360px] py-2.5 pl-4 pr-2 align-middle">
-                  <div className="flex items-center gap-2">
+                <td className="overflow-hidden py-2.5 pl-4 pr-2 align-middle">
+                  <div className="flex min-w-0 items-center gap-2">
                     <span className="inline-flex shrink-0 items-center rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-300 ring-1 ring-slate-700/80">
                       {task.formatLabel}
                     </span>
-                    <span className="truncate font-medium text-slate-100" title={task.path}>
+                    <span className="min-w-0 flex-1 truncate font-medium text-slate-100" title={task.path}>
                       {task.fileName}
                     </span>
                   </div>
@@ -211,7 +218,7 @@ export const QueueTable: React.FC<QueueTableProps> = ({
                         onChange={(e) =>
                           setPwdDrafts((prev) => ({ ...prev, [task.id]: e.target.value }))
                         }
-                        placeholder="自动试密未命中，输入密码按回车重试..."
+                        placeholder="输入密码按回车..."
                         className="h-6 flex-1 rounded border border-amber-500/40 bg-slate-950 px-2 text-xs text-slate-100 placeholder-slate-500 focus:border-amber-400 focus:outline-none"
                       />
                       <button
@@ -232,7 +239,7 @@ export const QueueTable: React.FC<QueueTableProps> = ({
                         className="inline-flex items-center gap-1 rounded bg-amber-500/20 px-2 py-1 text-[11px] font-medium text-amber-300 ring-1 ring-amber-500/40 hover:bg-amber-500/30"
                       >
                         <AlertTriangle className="h-3 w-3" />
-                        硬链接受限 · 点此选择降级重组方式
+                        选择分卷降级方式
                       </button>
                     </div>
                   )}
@@ -246,7 +253,7 @@ export const QueueTable: React.FC<QueueTableProps> = ({
                         className="inline-flex items-center gap-1 rounded bg-sky-500/15 px-2 py-1 text-[11px] font-medium text-sky-300 ring-1 ring-sky-500/35 transition hover:bg-sky-500/25"
                       >
                         <PackagePlus className="h-3 w-3" />
-                        检测到内含子压缩包 ({task.innerArchivesDetected.length})，点击手动解压
+                        手动解压子包 ({task.innerArchivesDetected.length})
                       </button>
                     </div>
                   )}
@@ -259,23 +266,23 @@ export const QueueTable: React.FC<QueueTableProps> = ({
                       onChange={(e) => onChangeEncoding(task.id, e.target.value)}
                       className="h-6 w-full rounded border border-slate-700/80 bg-slate-900 px-1.5 text-[11px] text-slate-200 focus:border-indigo-500 focus:outline-none"
                     >
-                      <option value="inherit">自动 ({task.encodingDetection.displayLabel})</option>
-                      <option value="shift_jis">Shift-JIS (932)</option>
-                      <option value="gbk">GBK (936)</option>
-                      <option value="big5">Big5 (950)</option>
-                      <option value="euc_kr">EUC-KR (949)</option>
+                      <option value="inherit">自动 · {task.encodingDetection.displayLabel}</option>
+                      <option value="shift_jis">Shift-JIS</option>
+                      <option value="gbk">GBK</option>
+                      <option value="big5">Big5</option>
+                      <option value="euc_kr">EUC-KR</option>
                       <option value="utf8">UTF-8</option>
                     </select>
                   ) : (
-                    <span className="text-[11px] text-slate-500">UTF-8 / 原生</span>
+                    <span className="text-[11px] text-slate-500">默认</span>
                   )}
                 </td>
 
-                <td className="px-2 py-2.5 text-right align-middle font-mono text-[11px] text-slate-300">
+                <td className="px-2 py-2.5 text-right align-middle font-mono text-[11px] whitespace-nowrap text-slate-300">
                   {formatBytes(task.fileSize)}
                 </td>
 
-                <td className="px-2 py-2.5 align-middle">
+                <td className="overflow-hidden px-2 py-2.5 align-middle">
                   <StatusCell task={task} />
                 </td>
 
@@ -376,16 +383,16 @@ const StatusCell: React.FC<{ task: QueueTask }> = ({ task }) => {
 
   if (task.status === "done") {
     return (
-      <div className="flex flex-col gap-0.5">
+      <div className="flex min-w-0 flex-col gap-0.5 overflow-hidden">
         <span
-          className="inline-flex items-center gap-1 text-emerald-400"
+          className="inline-flex min-w-0 items-center gap-1 text-emerald-400"
           title={task.message || "解压完成"}
         >
           <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-          <span className="truncate">{task.message || "解压完成"}</span>
+          <span className="min-w-0 flex-1 truncate">{task.message || "解压完成"}</span>
         </span>
         {task.engineUsed && (
-          <span className="text-[10px] text-slate-500">引擎: {task.engineUsed}</span>
+          <span className="truncate text-[10px] text-slate-500">引擎: {task.engineUsed}</span>
         )}
       </div>
     );

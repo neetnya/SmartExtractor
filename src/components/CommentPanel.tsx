@@ -66,10 +66,8 @@ export const CommentPanel: React.FC<CommentPanelProps> = ({
           注释 · 过滤 · 命名面板
         </div>
         <div className="flex flex-1 flex-col items-center justify-center text-center">
-          <FileCode2 className="mb-2 h-8 w-8 text-slate-700" />
-          <p className="leading-relaxed">
-            选中左侧队列项，查看压缩包注释与密码高亮、迷你 WizTree 类型过滤、单链空壳面包屑拼名与拍平设置。
-          </p>
+          <FileCode2 className="mb-2 h-7 w-7 text-slate-700" />
+          <p>选中左侧任务查看详情</p>
         </div>
       </aside>
     );
@@ -229,7 +227,7 @@ export const CommentPanel: React.FC<CommentPanelProps> = ({
                       onClick={() => onOpenVolumeModal(task)}
                       className="text-[11px] text-slate-400 underline decoration-slate-700 underline-offset-2 hover:text-slate-200"
                     >
-                      单卷 (手动关联)
+                      单卷
                     </button>
                   )}
                 </span>
@@ -316,9 +314,7 @@ export const CommentPanel: React.FC<CommentPanelProps> = ({
                   <HighlightedComment text={commentText} candidates={candidates} />
                 ) : (
                   <span className="text-slate-600">
-                    {insp.headerEncrypted
-                      ? "此包启用了文件名头加密，试密解锁后将自动补读目录树、注释、WizTree 与面包屑。"
-                      : "此压缩包未包含注释（选中任意文本右键可「作为密码尝试」或「加入密码本」）。"}
+                    {insp.headerEncrypted ? "加密头解锁后将自动读取注释" : "暂无注释"}
                   </span>
                 )}
               </div>
@@ -362,9 +358,7 @@ export const CommentPanel: React.FC<CommentPanelProps> = ({
                       ))}
                     </ul>
                   ) : (
-                    <p className="mt-2 text-[11px] text-slate-500">
-                      全部文件名均为 UTF-8 或纯 ASCII，无需转码。
-                    </p>
+                    <p className="mt-2 text-[11px] text-slate-500">UTF-8 / ASCII</p>
                   )}
                 </div>
               </div>

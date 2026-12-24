@@ -127,7 +127,7 @@ export const VolumeReorderModal: React.FC<VolumeReorderModalProps> = ({
           {/* 分卷排序列表 */}
           <div className="space-y-1.5">
             <div className="text-[11px] font-medium text-slate-400">
-              按解压先后顺序排列（支持拖动或点击上下箭头调整，第 1 卷必须为首卷）：
+              拖动或使用箭头调整顺序，#01 为首卷：
             </div>
             {items.map((fullPath, idx) => {
               const baseName = fullPath.split(/[\\/]/).pop() ?? fullPath;
@@ -224,7 +224,7 @@ export const VolumeReorderModal: React.FC<VolumeReorderModalProps> = ({
                   onChange={() => setFallbackStrategy("auto")}
                   className="accent-indigo-500"
                 />
-                <span>优先零拷贝硬链接虚拟重组（NTFS 推荐：0 空间、0 拷贝、不改原名）</span>
+                <span>零拷贝硬链接重组</span>
               </label>
               <label className="flex cursor-pointer items-center gap-2 text-slate-300">
                 <input
@@ -234,7 +234,7 @@ export const VolumeReorderModal: React.FC<VolumeReorderModalProps> = ({
                   onChange={() => setFallbackStrategy("copy_temp")}
                   className="accent-indigo-500"
                 />
-                <span>非 NTFS 降级：临时复制到系统临时目录规范重组（解压后自动删除）</span>
+                <span>临时复制重组</span>
               </label>
               <label className="flex cursor-pointer items-center gap-2 text-amber-300">
                 <input
@@ -244,7 +244,7 @@ export const VolumeReorderModal: React.FC<VolumeReorderModalProps> = ({
                   onChange={() => setFallbackStrategy("rename_in_place")}
                   className="accent-amber-500"
                 />
-                <span>非 NTFS 降级：确认将源分卷原地规范化重命名（会改动原文件名）</span>
+                <span>原地规范化重命名</span>
               </label>
             </div>
           </div>

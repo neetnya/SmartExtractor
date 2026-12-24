@@ -15,6 +15,7 @@ import {
   HardDrive,
   KeyRound,
   Layers,
+  PanelRight,
   Play,
   Plus,
   RefreshCw,
@@ -55,6 +56,7 @@ export function App() {
   const [volumeModalTaskId, setVolumeModalTaskId] = useState<string | null>(null);
   const [showPasswordBook, setShowPasswordBook] = useState(false);
   const [showLogs, setShowLogs] = useState(false);
+  const [showInspector, setShowInspector] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
@@ -264,6 +266,25 @@ export function App() {
       }
     },
     [config, showToast]
+  );
+
+  const applyGlobalBatch = useCallback(
+    async (patch: { defaultFlatten?: boolean; defaultPresetId?: string }) => {
+      try {
+        const [savedCfg, updatedTasks] = await invoke<[AppConfig, QueueTask[]]>(
+          "apply_global_batch_options",
+          {
+            defaultFlatten: patch.defaultFlatten ?? null,
+            defaultPresetId: patch.defaultPresetId ?? null,
+          }
+        );
+        setConfig(savedCfg);
+        setTasks(updatedTasks);
+      } catch (err) {
+        showToast(`更新全局选项失败: ${String(err)}`);
+      }
+    },
+    [showToast]
   );
 
   const handleRefreshTools = useCallback(async () => {
@@ -681,20 +702,10 @@ export function App() {
       {/* 顶部工具栏 */}
       <header className="flex shrink-0 items-center justify-between border-b border-slate-800/80 bg-slate-900/70 px-4 py-2.5 backdrop-blur">
         <div className="flex items-center gap-2.5">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-indigo-500 to-sky-500 text-xs font-bold text-white shadow">
+          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-gradient-to-br from-indigo-500 to-sky-500 text-xs font-bold text-white shadow">
             SE
           </div>
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="text-sm font-semibold tracking-tight text-white">SmartExtractor</h1>
-              <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300 ring-1 ring-emerald-500/30">
-                绿色便携
-              </span>
-            </div>
-            <p className="text-[10px] text-slate-400">
-              双引擎 · 分层试密 · 乱名分卷 · WizTree 过滤 · 聪明套娃
-            </p>
-          </div>
+          <h1 className="text-sm font-semibold tracking-tight text-white">SmartExtractor</h1>
         </div>
 
         <div className="flex items-center gap-1.5">
@@ -769,6 +780,24 @@ export function App() {
           </button>
           <button
             type="button"
+            onClick={() => setShowInspector((v) => !v)}
+            title="展开或收起右侧注释与单包高级详情面板"
+            className={`relative inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs transition ${
+              showInspector
+                ? "border-indigo-500/60 bg-indigo-500/20 text-indigo-200"
+                : "border-slate-800 bg-slate-900 text-slate-300 hover:bg-slate-800"
+            }`}
+          >
+            <PanelRight className="h-3.5 w-3.5" />
+            详情
+            {selectedTask &&
+              selectedTask.inspection.comment.passwordCandidates.length > 0 &&
+              !showInspector && (
+                <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+              )}
+          </button>
+          <button
+            type="button"
             onClick={() => setShowSettings((v) => !v)}
             className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs transition ${
               showSettings
@@ -782,13 +811,58 @@ export function App() {
         </div>
       </header>
 
-      {/* 编码倾向与快捷开关条 */}
+      {/* 全局快捷控制条 */}
       {config && (
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-slate-800/70 bg-slate-900/35 px-4 py-2 text-xs">
-          <div className="flex flex-wrap items-center gap-4">
+          <div className="flex flex-wrap items-center gap-3.5">
+            <label
+              className="flex cursor-pointer items-center gap-1.5 font-medium text-sky-300"
+              title="拍平子目录并借父目录重命名；检测到游戏/程序本体时自动跳过保护"
+            >
+              <input
+                type="checkbox"
+                checked={config.defaultFlatten}
+                onChange={(e) =>
+                  void applyGlobalBatch({ defaultFlatten: e.target.checked })
+                }
+                className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-950 accent-sky-500"
+              />
+              <span>拍平输出</span>
+            </label>
+
+            <label className="flex items-center gap-1.5 text-slate-300">
+              <span>过滤</span>
+              <select
+                value={config.defaultPresetId}
+                onChange={(e) =>
+                  void applyGlobalBatch({ defaultPresetId: e.target.value })
+                }
+                className="h-6 rounded border border-slate-700 bg-slate-950 px-2 text-[11px] text-slate-100 focus:border-indigo-500 focus:outline-none"
+              >
+                {presets.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label
+              className="flex cursor-pointer items-center gap-1.5 text-slate-300"
+              title={`自动递归解压内层套娃，最大深度 ${config.maxNestedDepth} 层`}
+            >
+              <input
+                type="checkbox"
+                checked={config.smartNested}
+                onChange={(e) => void patchConfig({ smartNested: e.target.checked })}
+                className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-950 accent-indigo-500"
+              />
+              <span>聪明套娃</span>
+            </label>
+
             <label className="flex items-center gap-1.5 text-slate-300">
               <SlidersHorizontal className="h-3.5 w-3.5 text-slate-400" />
-              <span>全局编码</span>
+              <span>编码</span>
               <select
                 value={config.encodingMode}
                 onChange={(e) =>
@@ -798,53 +872,43 @@ export function App() {
                 }
                 className="h-6 rounded border border-slate-700 bg-slate-950 px-2 text-[11px] text-slate-100 focus:border-indigo-500 focus:outline-none"
               >
-                <option value="auto">Auto (智能识别)</option>
-                <option value="shift_jis">Shift-JIS (CP932)</option>
-                <option value="gbk">GBK (CP936)</option>
-                <option value="big5">Big5 (CP950)</option>
-                <option value="euc_kr">EUC-KR (CP949)</option>
+                <option value="auto">自动</option>
+                <option value="shift_jis">Shift-JIS</option>
+                <option value="gbk">GBK</option>
+                <option value="big5">Big5</option>
+                <option value="euc_kr">EUC-KR</option>
                 <option value="utf8">UTF-8</option>
               </select>
             </label>
 
-            <label className="flex cursor-pointer items-center gap-1.5 text-slate-300">
+            <label
+              className="flex cursor-pointer items-center gap-1.5 text-slate-300"
+              title="自动识别编码遇到模糊字符时优先倾向日文 Shift-JIS (CP932)"
+            >
               <input
                 type="checkbox"
                 checked={config.preferCp932}
                 onChange={(e) => void patchConfig({ preferCp932: e.target.checked })}
                 className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-950 accent-indigo-500"
               />
-              <span>优先日文 (CP932)</span>
+              <span>优先日文</span>
             </label>
 
-            <label className="flex cursor-pointer items-center gap-1.5 text-slate-300">
+            <label
+              className="flex cursor-pointer items-center gap-1.5 text-slate-300"
+              title="全部层级解压成功后将原压缩包移入系统回收站"
+            >
               <input
                 type="checkbox"
-                checked={config.smartNested}
-                onChange={(e) => void patchConfig({ smartNested: e.target.checked })}
+                checked={config.afterExtractAction === "trash"}
+                onChange={(e) =>
+                  void patchConfig({
+                    afterExtractAction: e.target.checked ? "trash" : "keep",
+                  })
+                }
                 className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-950 accent-indigo-500"
               />
-              <span>聪明套娃 (≤{config.maxNestedDepth}层)</span>
-            </label>
-
-            <label className="flex cursor-pointer items-center gap-1.5 text-slate-300">
-              <input
-                type="checkbox"
-                checked={config.rarUseUnrar}
-                onChange={(e) => void patchConfig({ rarUseUnrar: e.target.checked })}
-                className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-950 accent-indigo-500"
-              />
-              <span>RAR 用 UnRAR</span>
-            </label>
-
-            <label className="flex cursor-pointer items-center gap-1.5 text-slate-300">
-              <input
-                type="checkbox"
-                checked={config.trySidecarTxt}
-                onChange={(e) => void patchConfig({ trySidecarTxt: e.target.checked })}
-                className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-950 accent-indigo-500"
-              />
-              <span>旁车 .txt</span>
+              <span>移入回收站</span>
             </label>
           </div>
 
@@ -965,11 +1029,21 @@ export function App() {
             </div>
 
             <label className="flex cursor-pointer items-center justify-between rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 text-slate-300">
-              <span>新任务默认拍平输出</span>
+              <span>RAR 直接使用 UnRAR</span>
               <input
                 type="checkbox"
-                checked={config.defaultFlatten}
-                onChange={(e) => void patchConfig({ defaultFlatten: e.target.checked })}
+                checked={config.rarUseUnrar}
+                onChange={(e) => void patchConfig({ rarUseUnrar: e.target.checked })}
+                className="h-3.5 w-3.5 accent-indigo-500"
+              />
+            </label>
+
+            <label className="flex cursor-pointer items-center justify-between rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 text-slate-300">
+              <span>读取旁车 .txt 试密</span>
+              <input
+                type="checkbox"
+                checked={config.trySidecarTxt}
+                onChange={(e) => void patchConfig({ trySidecarTxt: e.target.checked })}
                 className="h-3.5 w-3.5 accent-indigo-500"
               />
             </label>
@@ -1011,7 +1085,7 @@ export function App() {
         </div>
       )}
 
-      {/* 主体：左侧队列 + 右侧注释/WizTree/面包屑面板 */}
+      {/* 主体：队列全宽为主，右侧详情面板按需折叠 */}
       <main className="flex min-h-0 flex-1 overflow-hidden">
         <div className="min-w-0 flex-1 overflow-hidden">
           <QueueTable
@@ -1030,21 +1104,23 @@ export function App() {
             onOpenFolder={(p) => void handleOpenFolder(p)}
           />
         </div>
-        <CommentPanel
-          task={selectedTask}
-          presets={presets}
-          onRedetectEncoding={(id) => void handleRedetectEncoding(id)}
-          onReinspectTask={(id) => void handleReinspectTask(id)}
-          onOpenFolder={(p) => void handleOpenFolder(p)}
-          onCommentContextMenu={handleCommentContextMenu}
-          onTryPassword={(id, pwd) => void handleSubmitPassword(id, pwd)}
-          onSavePasswordToBook={(pwd, note) => void handleAddPasswordToBook(pwd, note)}
-          onCopyText={handleCopyText}
-          onOpenVolumeModal={(task) => setVolumeModalTaskId(task.id)}
-          onUpdateTaskOptions={(id, patch) => void handleUpdateTaskOptions(id, patch)}
-          onSavePreset={handleSavePreset}
-          onDeletePreset={handleDeletePreset}
-        />
+        {showInspector && (
+          <CommentPanel
+            task={selectedTask}
+            presets={presets}
+            onRedetectEncoding={(id) => void handleRedetectEncoding(id)}
+            onReinspectTask={(id) => void handleReinspectTask(id)}
+            onOpenFolder={(p) => void handleOpenFolder(p)}
+            onCommentContextMenu={handleCommentContextMenu}
+            onTryPassword={(id, pwd) => void handleSubmitPassword(id, pwd)}
+            onSavePasswordToBook={(pwd, note) => void handleAddPasswordToBook(pwd, note)}
+            onCopyText={handleCopyText}
+            onOpenVolumeModal={(task) => setVolumeModalTaskId(task.id)}
+            onUpdateTaskOptions={(id, patch) => void handleUpdateTaskOptions(id, patch)}
+            onSavePreset={handleSavePreset}
+            onDeletePreset={handleDeletePreset}
+          />
+        )}
       </main>
 
       {/* 可折叠底部实时日志抽屉 */}
@@ -1082,11 +1158,8 @@ export function App() {
       {/* 拖入遮罩层 */}
       {isDragging && (
         <div className="pointer-events-none fixed inset-0 z-40 flex items-center justify-center bg-slate-950/80 backdrop-blur-sm">
-          <div className="rounded-2xl border-2 border-dashed border-indigo-400 bg-indigo-500/10 px-12 py-10 text-center shadow-2xl">
-            <div className="text-lg font-semibold text-indigo-200">松开即可扫描加入解压队列</div>
-            <div className="mt-1.5 text-xs text-slate-300">
-              魔数识包 · 注释密码高亮 · 乱名分卷硬链接重组 · WizTree 过滤与套娃
-            </div>
+          <div className="rounded-2xl border-2 border-dashed border-indigo-400 bg-indigo-500/10 px-12 py-9 text-center shadow-2xl">
+            <div className="text-base font-semibold text-indigo-200">松开加入解压队列</div>
           </div>
         </div>
       )}

@@ -189,6 +189,52 @@ pub fn natural_sort_key(path: &Path) -> Vec<(bool, u64, String)> {
     tokens
 }
 
+/// 检测文件头是否为 WinZip 分卷首卷标志（`PK\x07\x08`）
+pub fn has_split_zip_header(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut b = [0u8; 4];
+    f.read_exact(&mut b).is_ok() && b == [0x50, 0x4B, 0x07, 0x08]
+}
+
+/// 读取分卷 ZIP 末卷 EOCD 中的 `disk_number`（0-based；如 7 卷 `.z01..z06 + .zip` 时末卷 `disk_number == 6`）
+pub fn read_zip_eocd_disk_number(path: &Path) -> Option<u16> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len < 22 {
+        return None;
+    }
+    let read_len = len.min(65_557) as usize;
+    f.seek(SeekFrom::Start(len - read_len as u64)).ok()?;
+    let mut buf = vec![0u8; read_len];
+    f.read_exact(&mut buf).ok()?;
+    for i in (0..=buf.len() - 22).rev() {
+        if buf[i..i + 4] == [0x50, 0x4B, 0x05, 0x06] {
+            let cmt = u16::from_le_bytes([buf[i + 20], buf[i + 21]]) as usize;
+            if i + 22 + cmt == buf.len() {
+                return Some(u16::from_le_bytes([buf[i + 4], buf[i + 5]]));
+            }
+        }
+    }
+    None
+}
+
+/// 判断一组 ZIP 分卷是 WinZip Split ZIP（`.z01..zNN + .zip`，入口为末卷 `.zip`）还是 7z 原始二进制切片（`.zip.001..`）
+pub fn is_winzip_split_zip(paths: &[PathBuf]) -> bool {
+    if paths.len() < 2 {
+        return false;
+    }
+    if has_split_zip_header(&paths[0]) {
+        return true;
+    }
+    if let Some(disk_num) = read_zip_eocd_disk_number(paths.last().unwrap()) {
+        return disk_num >= 1 && (disk_num as usize + 1) == paths.len();
+    }
+    false
+}
+
 /// 检查一组分卷是否已经是引擎可直接识别的标准分卷命名
 pub fn is_standard_volume_naming(paths: &[PathBuf], format: ArchiveFormat) -> bool {
     if paths.len() <= 1 {
@@ -204,7 +250,6 @@ pub fn is_standard_volume_naming(paths: &[PathBuf], format: ArchiveFormat) -> bo
 
     match format {
         ArchiveFormat::Rar4 | ArchiveFormat::Rar5 => {
-            // 全是同前缀 .partN.rar 或 .rar + .r00/.r01
             let all_part_rar = names.iter().all(|n| n.contains(".part") && n.ends_with(".rar"));
             let old_style = names[0].ends_with(".rar")
                 && names[1..].iter().all(|n| {
@@ -215,7 +260,29 @@ pub fn is_standard_volume_naming(paths: &[PathBuf], format: ArchiveFormat) -> bo
                 });
             all_part_rar || old_style
         }
-        ArchiveFormat::SevenZip | ArchiveFormat::Zip => {
+        ArchiveFormat::Zip => {
+            if is_winzip_split_zip(paths) {
+                // WinZip Split ZIP 标准命名：同前缀 `.z01..z{N-1}` 且末卷必须为 `.zip`
+                let last = &names[names.len() - 1];
+                let Some(stem) = last.strip_suffix(".zip") else {
+                    return false;
+                };
+                return names[..names.len() - 1].iter().enumerate().all(|(idx, n)| {
+                    let expected = format!("{stem}.z{:02}", idx + 1);
+                    n == &expected
+                });
+            }
+            let all_numeric = names.iter().enumerate().all(|(idx, n)| {
+                let expected = format!(".{:03}", idx + 1);
+                n.ends_with(&expected)
+            });
+            if all_numeric {
+                let prefix0 = &names[0][..names[0].len() - 4];
+                return names.iter().all(|n| &n[..n.len() - 4] == prefix0);
+            }
+            false
+        }
+        ArchiveFormat::SevenZip => {
             let all_numeric = names.iter().enumerate().all(|(idx, n)| {
                 let expected = format!(".{:03}", idx + 1);
                 n.ends_with(&expected)
@@ -262,10 +329,17 @@ pub fn prepare_virtual_volumes(
     if ordered_paths.is_empty() {
         return Err(VolumeAssemblyError::Io("分卷列表为空".to_string()));
     }
+    let split_zip = format == ArchiveFormat::Zip && is_winzip_split_zip(ordered_paths);
+    let entry_idx = if split_zip {
+        ordered_paths.len() - 1
+    } else {
+        0
+    };
+
     if ordered_paths.len() == 1 || is_standard_volume_naming(ordered_paths, format) {
         return Ok(VirtualVolumeGuard {
             temp_dir: None,
-            entry_archive_path: ordered_paths[0].clone(),
+            entry_archive_path: ordered_paths[entry_idx].clone(),
             mode_used: "native".to_string(),
         });
     }
@@ -276,9 +350,10 @@ pub fn prepare_virtual_volumes(
 
     // 若用户已明确选择「原地规范化重命名」降级
     if fallback_strategy == "rename_in_place" {
-        let mut renamed_first = None;
+        let mut entry_path = None;
         for (idx, src) in ordered_paths.iter().enumerate() {
-            let canonical_name = canonical_volume_name(idx, ordered_paths.len(), format, "volume");
+            let canonical_name =
+                canonical_volume_name(idx, ordered_paths.len(), format, split_zip, "volume");
             let dst = first_parent.join(&canonical_name);
             if src != &dst {
                 if dst.exists() {
@@ -290,13 +365,13 @@ pub fn prepare_virtual_volumes(
                 fs::rename(src, &dst)
                     .map_err(|e| VolumeAssemblyError::Io(format!("原地重命名失败: {e}")))?;
             }
-            if idx == 0 {
-                renamed_first = Some(dst);
+            if idx == entry_idx {
+                entry_path = Some(dst);
             }
         }
         return Ok(VirtualVolumeGuard {
             temp_dir: None,
-            entry_archive_path: renamed_first.unwrap(),
+            entry_archive_path: entry_path.unwrap(),
             mode_used: "rename_in_place".to_string(),
         });
     }
@@ -308,21 +383,22 @@ pub fn prepare_virtual_volumes(
         let copy_base = std::env::temp_dir().join(format!(".se_tmp_vol_{short_id}"));
         fs::create_dir_all(&copy_base)
             .map_err(|e| VolumeAssemblyError::Io(format!("创建临时复制目录失败: {e}")))?;
-        let mut first_entry = None;
+        let mut entry_path = None;
         for (idx, src) in ordered_paths.iter().enumerate() {
-            let name = canonical_volume_name(idx, ordered_paths.len(), format, "archive");
+            let name =
+                canonical_volume_name(idx, ordered_paths.len(), format, split_zip, "archive");
             let dst = copy_base.join(name);
             if let Err(e) = fs::copy(src, &dst) {
                 let _ = fs::remove_dir_all(&copy_base);
                 return Err(VolumeAssemblyError::Io(format!("复制分卷到临时目录失败: {e}")));
             }
-            if idx == 0 {
-                first_entry = Some(dst);
+            if idx == entry_idx {
+                entry_path = Some(dst);
             }
         }
         return Ok(VirtualVolumeGuard {
             temp_dir: Some(copy_base),
-            entry_archive_path: first_entry.unwrap(),
+            entry_archive_path: entry_path.unwrap(),
             mode_used: "copy_temp".to_string(),
         });
     }
@@ -335,9 +411,9 @@ pub fn prepare_virtual_volumes(
         )));
     }
 
-    let mut first_entry = None;
+    let mut entry_path = None;
     for (idx, src) in ordered_paths.iter().enumerate() {
-        let name = canonical_volume_name(idx, ordered_paths.len(), format, "archive");
+        let name = canonical_volume_name(idx, ordered_paths.len(), format, split_zip, "archive");
         let dst = temp_dir.join(name);
         if let Err(e) = fs::hard_link(src, &dst) {
             let _ = fs::remove_dir_all(&temp_dir);
@@ -345,26 +421,43 @@ pub fn prepare_virtual_volumes(
                 "当前盘符不支持 NTFS 硬链接（exFAT / FAT32 / SMB / 网盘挂载盘常见）: {e}"
             )));
         }
-        if idx == 0 {
-            first_entry = Some(dst);
+        if idx == entry_idx {
+            entry_path = Some(dst);
         }
     }
 
     Ok(VirtualVolumeGuard {
         temp_dir: Some(temp_dir),
-        entry_archive_path: first_entry.unwrap(),
+        entry_archive_path: entry_path.unwrap(),
         mode_used: "hardlink".to_string(),
     })
 }
 
-fn canonical_volume_name(idx: usize, total: usize, format: ArchiveFormat, prefix: &str) -> String {
+fn canonical_volume_name(
+    idx: usize,
+    total: usize,
+    format: ArchiveFormat,
+    split_zip: bool,
+    prefix: &str,
+) -> String {
     match format {
         ArchiveFormat::Rar4 | ArchiveFormat::Rar5 => {
             let width = if total >= 100 { 3 } else { 2 };
             format!("{prefix}.part{:0width$}.rar", idx + 1, width = width)
         }
         ArchiveFormat::SevenZip => format!("{prefix}.7z.{:03}", idx + 1),
-        ArchiveFormat::Zip => format!("{prefix}.zip.{:03}", idx + 1),
+        ArchiveFormat::Zip => {
+            if split_zip {
+                // WinZip 分卷：前 N-1 卷命名为 .z01..zNN，末卷命名为 .zip
+                if idx + 1 == total {
+                    format!("{prefix}.zip")
+                } else {
+                    format!("{prefix}.z{:02}", idx + 1)
+                }
+            } else {
+                format!("{prefix}.zip.{:03}", idx + 1)
+            }
+        }
         _ => format!("{prefix}.{:03}", idx + 1),
     }
 }
@@ -454,6 +547,41 @@ mod tests {
         // 原始文件必须完好无损
         assert!(a.exists() && b.exists());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hardlink_winzip_split_zip_renames_tail_to_zip_and_sets_entry_to_zip() {
+        let dir = std::env::temp_dir().join(format!("se_szip_test_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let z01 = write_temp(&dir, "story.z01", &[0x50, 0x4B, 0x07, 0x08, 0, 0, 0, 0]);
+        let z02 = write_temp(&dir, "story.z02", &[1, 2, 3, 4, 5, 6, 7, 8]);
+        let mut ebup_bytes = vec![0u8; 32];
+        // Valid EOCD with disk_number = 2 (3 volumes total: z01, z02, .zip)
+        ebup_bytes.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06, 0x02, 0x00, 0x02, 0x00]);
+        ebup_bytes.extend_from_slice(&[0u8; 14]);
+        let ebup = write_temp(&dir, "story.EBUP", &ebup_bytes);
+
+        assert!(!is_standard_volume_naming(
+            &[z01.clone(), z02.clone(), ebup.clone()],
+            ArchiveFormat::Zip
+        ));
+
+        let guard = prepare_virtual_volumes(
+            &[z01.clone(), z02.clone(), ebup.clone()],
+            ArchiveFormat::Zip,
+            "auto",
+        )
+        .unwrap();
+        assert_eq!(guard.mode_used, "hardlink");
+        let td = guard.temp_dir.clone().unwrap();
+        assert!(td.join("archive.z01").exists());
+        assert!(td.join("archive.z02").exists());
+        assert!(td.join("archive.zip").exists());
+        assert_eq!(guard.entry_archive_path, td.join("archive.zip"));
+
+        drop(guard);
+        assert!(!td.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

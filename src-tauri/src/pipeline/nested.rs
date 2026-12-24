@@ -57,7 +57,10 @@ pub fn evaluate_nested_layer(layer_dir: &Path, parent_format: ArchiveFormat) -> 
     for entry in WalkDir::new(layer_dir).follow_links(false).into_iter().flatten() {
         if entry.file_type().is_file() {
             let p = entry.into_path();
-            if p.components()
+            // 仅过滤 layer_dir 内部的 .se_tmp* 子目录，切勿因为 layer_dir 自身位于 .se_tmp_w_* 下而跳过全部文件！
+            let rel = p.strip_prefix(layer_dir).unwrap_or(&p);
+            if rel
+                .components()
                 .any(|c| c.as_os_str().to_string_lossy().starts_with(".se_tmp"))
             {
                 continue;
@@ -293,5 +296,36 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_recurses_png_polyglot_jpg_inside_se_tmp_work_dir() {
+        // 回归测试：工作目录祖先含 `.se_tmp_w_*` 时，必须能正常识别内层 PNG 图种 .jpg 并触发自动套娃
+        let base = std::env::temp_dir().join(format!(".se_tmp_w_{}", &uuid::Uuid::new_v4().to_string()[..6]));
+        let layer_dir = base.join("l0_abcd");
+        fs::create_dir_all(&layer_dir).unwrap();
+
+        let mut polyglot = Vec::new();
+        polyglot.extend_from_slice(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+        polyglot.extend_from_slice(&0u32.to_be_bytes());
+        polyglot.extend_from_slice(b"IEND");
+        polyglot.extend_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
+        polyglot.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
+        polyglot.extend_from_slice(&[0u8; 26]);
+        polyglot.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+        polyglot.extend_from_slice(&[0u8; 18]);
+
+        fs::write(layer_dir.join("26.09.jpg"), &polyglot).unwrap();
+
+        match evaluate_nested_layer(&layer_dir, ArchiveFormat::Zip) {
+            NestedDecision::AutoRecurse { archives, .. } => {
+                assert_eq!(archives.len(), 1);
+                assert_eq!(archives[0].format, ArchiveFormat::Zip);
+                assert!(archives[0].embedded_payload.is_some());
+            }
+            other => panic!("Expected AutoRecurse for PNG polyglot inside .se_tmp_w_*, got {:?}", other),
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

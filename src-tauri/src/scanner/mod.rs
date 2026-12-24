@@ -1,7 +1,7 @@
 pub mod magic;
 pub mod volumes;
 
-use magic::{detect_magic, is_candidate_volume_slice, ArchiveFormat, MagicMatch};
+use magic::{detect_magic, is_candidate_volume_slice, ArchiveFormat, EmbeddedPayload, MagicMatch};
 use regex::Regex;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
@@ -9,8 +9,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use volumes::{
-    is_standard_volume_naming, natural_sort_key, parse_rar4_volume_info, parse_rar5_volume_info,
-    VolumeGroupInfo,
+    is_standard_volume_naming, is_winzip_split_zip, natural_sort_key, parse_rar4_volume_info,
+    parse_rar5_volume_info, read_zip_eocd_disk_number, VolumeGroupInfo,
 };
 use walkdir::WalkDir;
 
@@ -20,9 +20,13 @@ pub struct ScannedArchive {
     pub path: PathBuf,
     pub file_name: String,
     pub parent_dir: String,
+    /// 用户拖入时的顶层根目录（文件直拖为其父目录，目录拖入为该目录），拍平剥离单包壳目录时绝不越过此边界
+    pub source_root: PathBuf,
     pub file_size: u64,
     pub format: ArchiveFormat,
     pub badge: Option<String>,
+    /// 若为视频种 / 图种伪装，记录真实压缩包在原文件中的精确字节区间 `[start, end)`
+    pub embedded_payload: Option<EmbeddedPayload>,
     /// 同目录下已归并的后续分卷（不含首卷本身）
     pub companion_volumes: Vec<PathBuf>,
     /// 完整分卷组元数据（含顺序、置信度、是否需硬链接虚拟重组）
@@ -43,7 +47,7 @@ struct DirEntryCandidate {
 /// - 解析 RAR5 精确 volume_number、RAR4 MHD_FIRSTVOLUME 与 7z/ZIP 等长切片
 /// - 归并分卷组并标记低置信度乱名分卷（供零拷贝硬链接虚拟重组与手动排序兜底）
 pub fn scan_input_paths(inputs: &[PathBuf]) -> Vec<ScannedArchive> {
-    let mut by_dir: BTreeMap<PathBuf, Vec<(PathBuf, bool)>> = BTreeMap::new();
+    let mut by_dir: BTreeMap<PathBuf, Vec<(PathBuf, bool, PathBuf)>> = BTreeMap::new();
     let mut seen_files: HashSet<PathBuf> = HashSet::new();
 
     for input in inputs {
@@ -56,7 +60,10 @@ pub fn scan_input_paths(inputs: &[PathBuf]) -> Vec<ScannedArchive> {
                 .unwrap_or_else(|| Path::new("."))
                 .to_path_buf();
             if seen_files.insert(input.clone()) {
-                by_dir.entry(parent).or_default().push((input.clone(), true));
+                by_dir
+                    .entry(parent.clone())
+                    .or_default()
+                    .push((input.clone(), true, parent));
             }
         } else if input.is_dir() {
             for entry in WalkDir::new(input).follow_links(false).into_iter().flatten() {
@@ -64,7 +71,9 @@ pub fn scan_input_paths(inputs: &[PathBuf]) -> Vec<ScannedArchive> {
                     continue;
                 }
                 let path = entry.into_path();
-                if path
+                // 仅跳过扫描根目录“内部”的隐藏临时子目录，切勿误伤根目录本身位于 .se_tmp_w_* 下的套娃层！
+                let rel = path.strip_prefix(input).unwrap_or(&path);
+                if rel
                     .components()
                     .any(|c| c.as_os_str().to_string_lossy().starts_with(".se_tmp"))
                 {
@@ -75,7 +84,10 @@ pub fn scan_input_paths(inputs: &[PathBuf]) -> Vec<ScannedArchive> {
                     .unwrap_or_else(|| Path::new("."))
                     .to_path_buf();
                 if seen_files.insert(path.clone()) {
-                    by_dir.entry(parent).or_default().push((path, false));
+                    by_dir
+                        .entry(parent)
+                        .or_default()
+                        .push((path, false, input.clone()));
                 }
             }
         }
@@ -91,15 +103,17 @@ pub fn scan_input_paths(inputs: &[PathBuf]) -> Vec<ScannedArchive> {
     results
 }
 
-fn scan_single_directory(dir: &Path, files: Vec<(PathBuf, bool)>) -> Vec<ScannedArchive> {
+fn scan_single_directory(dir: &Path, files: Vec<(PathBuf, bool, PathBuf)>) -> Vec<ScannedArchive> {
     let mut candidates = Vec::new();
     let mut retained_slices: Vec<(PathBuf, u64)> = Vec::new();
+    let mut source_roots: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
 
-    for (path, is_direct) in files {
+    for (path, is_direct, src_root) in files {
         let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         if size == 0 {
             continue;
         }
+        source_roots.insert(path.clone(), src_root);
         match detect_magic(&path, is_direct) {
             Ok(Some(m)) => candidates.push(DirEntryCandidate {
                 path,
@@ -408,6 +422,14 @@ fn scan_single_directory(dir: &Path, files: Vec<(PathBuf, bool)>) -> Vec<Scanned
             }
 
             let standard = is_standard_volume_naming(&ordered, c.magic.format);
+            let verified_split_zip = c.magic.format == ArchiveFormat::Zip
+                && is_winzip_split_zip(&ordered)
+                && ordered
+                    .last()
+                    .and_then(|last| read_zip_eocd_disk_number(last))
+                    .map(|disk| disk as usize + 1 == ordered.len())
+                    .unwrap_or(false);
+
             volume_groups.insert(
                 c.path.clone(),
                 VolumeGroupInfo {
@@ -415,13 +437,17 @@ fn scan_single_directory(dir: &Path, files: Vec<(PathBuf, bool)>) -> Vec<Scanned
                         .iter()
                         .map(|p| p.to_string_lossy().to_string())
                         .collect(),
-                    confidence: if standard {
+                    confidence: if standard || verified_split_zip {
                         "high".to_string()
                     } else {
                         "low".to_string()
                     },
                     needs_virtual_assembly: !standard,
-                    reason: "同目录等长无魔数切片归组（建议确认排序）".to_string(),
+                    reason: if verified_split_zip {
+                        "WinZip 分卷 ZIP（已通过末卷 EOCD 校验全部卷数）".to_string()
+                    } else {
+                        "同目录等长无魔数切片归组（建议确认排序）".to_string()
+                    },
                     fallback_strategy: "auto".to_string(),
                 },
             );
@@ -457,13 +483,19 @@ fn scan_single_directory(dir: &Path, files: Vec<(PathBuf, bool)>) -> Vec<Scanned
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
 
+        let source_root = source_roots
+            .remove(&c.path)
+            .unwrap_or_else(|| dir.to_path_buf());
+
         output.push(ScannedArchive {
             path: c.path.clone(),
             file_name,
             parent_dir: parent_str.clone(),
+            source_root,
             file_size: c.size,
             format: c.magic.format,
             badge: c.magic.badge,
+            embedded_payload: c.magic.embedded_payload,
             companion_volumes,
             volume_group: vg,
             suspected_slice_count,

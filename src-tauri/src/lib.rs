@@ -13,7 +13,7 @@ use crate::engine::{
     build_queue_task, detect_tools, push_log, resolve_effective_codepage, AppLogEntry, QueueTask,
     TaskStatus, ToolStatus,
 };
-use crate::inspect::encoding::detect_zip_encoding;
+use crate::inspect::encoding::{detect_zip_encoding_range, inspect_embedded_zip_entries};
 use crate::inspect::tree::inspect_archive_tree;
 use crate::password::store::{
     bulk_import_passwords, load_passwords, remove_password, upsert_password,
@@ -105,6 +105,72 @@ async fn update_config(
     Ok(new_config)
 }
 
+/// 一键应用全局拍平或全局过滤预设：同步写入 config.json 并刷新队列中所有待解压任务
+#[tauri::command]
+async fn apply_global_batch_options(
+    state: State<'_, AppState>,
+    default_flatten: Option<bool>,
+    default_preset_id: Option<String>,
+) -> Result<(AppConfig, Vec<QueueTask>), String> {
+    let presets = load_presets(&state.paths).unwrap_or_default();
+
+    let updated_config = {
+        let mut cfg = state.config.lock().await;
+        if let Some(flat) = default_flatten {
+            cfg.default_flatten = flat;
+        }
+        if let Some(ref pid) = default_preset_id {
+            cfg.default_preset_id = pid.clone();
+        }
+        cfg.sanitize();
+        cfg.save(&state.paths)?;
+        cfg.clone()
+    };
+
+    let selected_preset = default_preset_id
+        .as_deref()
+        .and_then(|pid| presets.iter().find(|p| p.id == pid));
+
+    let updated_tasks = {
+        let mut guard = state.tasks.lock().await;
+        for task in guard.iter_mut() {
+            let is_mutable = matches!(
+                task.status,
+                TaskStatus::Pending
+                    | TaskStatus::PasswordRequired
+                    | TaskStatus::VolumeFallbackRequired
+                    | TaskStatus::Error
+            );
+            if !is_mutable {
+                continue;
+            }
+            if let Some(flat) = default_flatten {
+                task.flatten_output = flat;
+            }
+            if let Some(preset) = selected_preset {
+                task.active_preset_id = preset.id.clone();
+                task.selected_categories = if preset.id == "all" {
+                    vec![
+                        "video".into(),
+                        "image".into(),
+                        "audio".into(),
+                        "project".into(),
+                        "document".into(),
+                        "other".into(),
+                        "junk".into(),
+                    ]
+                } else {
+                    preset.categories.clone()
+                };
+                task.exclude_patterns = preset.exclude_patterns.clone();
+            }
+        }
+        guard.clone()
+    };
+
+    Ok((updated_config, updated_tasks))
+}
+
 #[tauri::command]
 async fn add_paths_to_queue(
     app: AppHandle,
@@ -179,8 +245,17 @@ async fn inspect_task_now(
     let fmt = snapshot.format;
     let pwd = snapshot.password.clone();
     let zip_cmt = snapshot.encoding_detection.comment_preview.clone();
+    let embedded = snapshot.embedded_payload;
+    let enc_det = snapshot.encoding_detection.clone();
 
     let insp = tokio::task::spawn_blocking(move || {
+        if let Some(ep) = embedded {
+            if fmt.is_zip() {
+                if let Some(emb) = inspect_embedded_zip_entries(&path, ep.start, ep.end, &enc_det) {
+                    return emb;
+                }
+            }
+        }
         inspect_archive_tree(
             tools.sevenzip_path.as_deref().map(Path::new),
             tools.sevenzip_supports_mcp,
@@ -214,7 +289,7 @@ async fn redetect_task_encoding(
     let default_prefer = state.config.lock().await.prefer_cp932;
     let use_cp932 = prefer_cp932.unwrap_or(default_prefer);
 
-    let (path, is_zip, file_name) = {
+    let (path, is_zip, file_name, embedded) = {
         let guard = state.tasks.lock().await;
         let task = guard
             .iter()
@@ -224,6 +299,7 @@ async fn redetect_task_encoding(
             PathBuf::from(&task.path),
             task.format.is_zip(),
             task.file_name.clone(),
+            task.embedded_payload,
         )
     };
 
@@ -236,9 +312,11 @@ async fn redetect_task_encoding(
             .ok_or_else(|| "任务不存在".to_string());
     }
 
-    let detected = tokio::task::spawn_blocking(move || detect_zip_encoding(&path, use_cp932))
-        .await
-        .map_err(|e| format!("重新识码失败: {e}"))??;
+    let range = embedded.map(|p| (p.start, p.end));
+    let detected =
+        tokio::task::spawn_blocking(move || detect_zip_encoding_range(&path, use_cp932, range))
+            .await
+            .map_err(|e| format!("重新识码失败: {e}"))??;
 
     let label = detected.display_label.clone();
     let updated = {
@@ -724,6 +802,7 @@ pub fn run() {
             get_bootstrap,
             refresh_tools,
             update_config,
+            apply_global_batch_options,
             add_paths_to_queue,
             inspect_task_now,
             redetect_task_encoding,

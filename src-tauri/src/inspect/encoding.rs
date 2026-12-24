@@ -63,19 +63,34 @@ pub fn label_for_encoding(enc: &str) -> &'static str {
 /// 解析 ZIP 中央目录（兼容 ZIP64 EOCD 与 Info-ZIP 0x7075 Unicode 扩展头），
 /// 剔除纯 ASCII 文件名后拼接所有非 UTF-8 原始字节送入 chardetng 并做解码有效性 + 日文假名二次校验。
 pub fn detect_zip_encoding(path: &Path, prefer_cp932: bool) -> Result<EncodingDetection, String> {
+    detect_zip_encoding_range(path, prefer_cp932, None)
+}
+
+/// 支持从伪装容器（MP4 / PNG / JPEG）的精确字节区间 `[start, end)` 直接预读内部 ZIP 编码与注释（< 1ms 零拷贝）
+pub fn detect_zip_encoding_range(
+    path: &Path,
+    prefer_cp932: bool,
+    range: Option<(u64, u64)>,
+) -> Result<EncodingDetection, String> {
     let mut file = File::open(path).map_err(|e| format!("无法打开 ZIP 文件: {e}"))?;
-    let file_len = file
+    let actual_file_len = file
         .metadata()
         .map_err(|e| format!("无法获取文件大小: {e}"))?
         .len();
 
-    if file_len < 22 {
+    let (base_offset, end_offset) = match range {
+        Some((s, e)) if e > s && e <= actual_file_len => (s, e),
+        _ => (0, actual_file_len),
+    };
+    let virtual_len = end_offset - base_offset;
+
+    if virtual_len < 22 {
         return Ok(EncodingDetection::default_non_zip());
     }
 
-    // 1. 从文件末尾寻找 EOCD (最大注释 65535 + EOCD 22)
-    let tail_size = file_len.min(65_535 + 22 + 64) as usize;
-    let tail_start = file_len - tail_size as u64;
+    // 1. 从虚拟区间末尾寻找 EOCD (最大注释 65535 + EOCD 22)
+    let tail_size = virtual_len.min(65_535 + 22 + 64) as usize;
+    let tail_start = end_offset - tail_size as u64;
     file.seek(SeekFrom::Start(tail_start))
         .map_err(|e| format!("定位 ZIP 尾部失败: {e}"))?;
     let mut tail = vec![0u8; tail_size];
@@ -98,20 +113,27 @@ pub fn detect_zip_encoding(path: &Path, prefer_cp932: bool) -> Result<EncodingDe
     };
 
     // 2. ZIP64 EOCD 兼容解析
-    let (cd_offset, cd_size) = if cd_offset_32 == 0xFFFF_FFFF || cd_size_32 == 0xFFFF_FFFF {
-        resolve_zip64_cd(&mut file, tail_start + eocd_pos_in_tail as u64, file_len)
-            .unwrap_or((cd_offset_32, cd_size_32))
+    let (cd_offset_rel, cd_size) = if cd_offset_32 == 0xFFFF_FFFF || cd_size_32 == 0xFFFF_FFFF {
+        resolve_zip64_cd(
+            &mut file,
+            tail_start + eocd_pos_in_tail as u64,
+            base_offset,
+            end_offset,
+        )
+        .unwrap_or((cd_offset_32, cd_size_32))
     } else {
         (cd_offset_32, cd_size_32)
     };
+
+    let cd_abs_offset = base_offset.saturating_add(cd_offset_rel);
 
     // 3. 读取中央目录条目
     let mut non_ascii_names: Vec<Vec<u8>> = Vec::new();
     let mut all_flagged_utf8 = true;
 
-    if cd_offset < file_len && cd_size > 0 {
-        let read_len = (cd_size.min(file_len - cd_offset) as usize).min(MAX_CD_READ_BYTES);
-        file.seek(SeekFrom::Start(cd_offset))
+    if cd_abs_offset < end_offset && cd_size > 0 {
+        let read_len = (cd_size.min(end_offset - cd_abs_offset) as usize).min(MAX_CD_READ_BYTES);
+        file.seek(SeekFrom::Start(cd_abs_offset))
             .map_err(|e| format!("定位中央目录失败: {e}"))?;
         let mut cd_buf = vec![0u8; read_len];
         file.read_exact(&mut cd_buf)
@@ -355,8 +377,13 @@ fn find_eocd(tail: &[u8]) -> Option<usize> {
     None
 }
 
-fn resolve_zip64_cd(file: &mut File, eocd_abs_offset: u64, file_len: u64) -> Option<(u64, u64)> {
-    if eocd_abs_offset < 20 {
+fn resolve_zip64_cd(
+    file: &mut File,
+    eocd_abs_offset: u64,
+    base_offset: u64,
+    end_offset: u64,
+) -> Option<(u64, u64)> {
+    if eocd_abs_offset < base_offset + 20 {
         return None;
     }
     let locator_offset = eocd_abs_offset - 20;
@@ -367,11 +394,12 @@ fn resolve_zip64_cd(file: &mut File, eocd_abs_offset: u64, file_len: u64) -> Opt
         return None;
     }
 
-    let z64_offset = u64::from_le_bytes(loc[8..16].try_into().ok()?);
-    if z64_offset + 56 > file_len {
+    let z64_rel = u64::from_le_bytes(loc[8..16].try_into().ok()?);
+    let z64_abs = base_offset.checked_add(z64_rel)?;
+    if z64_abs + 56 > end_offset {
         return None;
     }
-    file.seek(SeekFrom::Start(z64_offset)).ok()?;
+    file.seek(SeekFrom::Start(z64_abs)).ok()?;
     let mut z64 = [0u8; 56];
     file.read_exact(&mut z64).ok()?;
     if z64[0..4] != ZIP64_EOCD_SIG {
@@ -381,6 +409,149 @@ fn resolve_zip64_cd(file: &mut File, eocd_abs_offset: u64, file_len: u64) -> Opt
     let cd_size = u64::from_le_bytes(z64[40..48].try_into().ok()?);
     let cd_offset = u64::from_le_bytes(z64[48..56].try_into().ok()?);
     Some((cd_offset, cd_size))
+}
+
+/// 直接从嵌入 ZIP 区间 `[start, end)` 预读文件目录树（< 1ms 零拷贝，无需先切片即可预览注释/加密/WizTree）
+pub fn inspect_embedded_zip_entries(
+    path: &Path,
+    start: u64,
+    end: u64,
+    enc: &EncodingDetection,
+) -> Option<crate::inspect::tree::ArchiveInspection> {
+    use crate::inspect::comment::build_comment_info;
+    use crate::inspect::tree::{
+        build_category_stats, detect_likely_nested_shell, detect_single_chain_breadcrumb,
+        select_probe_file, ArchiveEntry, ArchiveInspection,
+    };
+    use crate::scanner::magic::ArchiveFormat;
+
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if end <= start || end > file_len || end - start < 22 {
+        return None;
+    }
+
+    let virtual_len = end - start;
+    let tail_size = virtual_len.min(65_535 + 22 + 64) as usize;
+    let tail_start = end - tail_size as u64;
+    file.seek(SeekFrom::Start(tail_start)).ok()?;
+    let mut tail = vec![0u8; tail_size];
+    file.read_exact(&mut tail).ok()?;
+
+    let eocd_pos = find_eocd(&tail)?;
+    let eocd = &tail[eocd_pos..];
+    let cd_size_32 = u32::from_le_bytes([eocd[12], eocd[13], eocd[14], eocd[15]]) as u64;
+    let cd_off_32 = u32::from_le_bytes([eocd[16], eocd[17], eocd[18], eocd[19]]) as u64;
+
+    let (cd_rel, cd_size) = if cd_off_32 == 0xFFFF_FFFF || cd_size_32 == 0xFFFF_FFFF {
+        resolve_zip64_cd(&mut file, tail_start + eocd_pos as u64, start, end)
+            .unwrap_or((cd_off_32, cd_size_32))
+    } else {
+        (cd_off_32, cd_size_32)
+    };
+
+    let cd_abs = start.checked_add(cd_rel)?;
+    if cd_abs >= end || cd_size == 0 {
+        return None;
+    }
+    let read_len = (cd_size.min(end - cd_abs) as usize).min(MAX_CD_READ_BYTES);
+    file.seek(SeekFrom::Start(cd_abs)).ok()?;
+    let mut cd_buf = vec![0u8; read_len];
+    file.read_exact(&mut cd_buf).ok()?;
+
+    let encoding_ref = match enc.detected_encoding.as_str() {
+        "shift_jis" => SHIFT_JIS,
+        "gbk" => GBK,
+        "big5" => BIG5,
+        "euc_kr" => EUC_KR,
+        _ => UTF_8,
+    };
+
+    let mut entries = Vec::new();
+    let mut offset = 0usize;
+    while offset + 46 <= cd_buf.len() {
+        if cd_buf[offset..offset + 4] != CD_HEADER_SIG {
+            break;
+        }
+        let flags = u16::from_le_bytes([cd_buf[offset + 8], cd_buf[offset + 9]]);
+        let uncomp_size = u32::from_le_bytes([
+            cd_buf[offset + 24],
+            cd_buf[offset + 25],
+            cd_buf[offset + 26],
+            cd_buf[offset + 27],
+        ]) as u64;
+        let name_len = u16::from_le_bytes([cd_buf[offset + 28], cd_buf[offset + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([cd_buf[offset + 30], cd_buf[offset + 31]]) as usize;
+        let cmt_len = u16::from_le_bytes([cd_buf[offset + 32], cd_buf[offset + 33]]) as usize;
+        let next = offset + 46 + name_len + extra_len + cmt_len;
+        if next > cd_buf.len() {
+            break;
+        }
+        let name_bytes = &cd_buf[offset + 46..offset + 46 + name_len];
+        let is_utf8 = (flags & 0x0800) != 0;
+        let decoded = if is_utf8 {
+            String::from_utf8_lossy(name_bytes).into_owned()
+        } else {
+            encoding_ref.decode(name_bytes).0.into_owned()
+        };
+        let is_dir = decoded.ends_with('/') || decoded.ends_with('\\');
+        let encrypted = (flags & 0x0001) != 0;
+        entries.push(ArchiveEntry {
+            path: decoded,
+            size: uncomp_size,
+            is_dir,
+            encrypted,
+            block: None,
+        });
+        offset = next;
+    }
+
+    let file_entries: Vec<&ArchiveEntry> = entries.iter().filter(|e| !e.is_dir).collect();
+    let file_count = file_entries.len();
+    let total_uncompressed_size: u64 = file_entries.iter().map(|e| e.size).sum();
+    let content_encrypted = file_entries.iter().any(|e| e.encrypted);
+    let probe_file = select_probe_file(false, &file_entries);
+    let sample_entries = file_entries.iter().take(6).map(|e| e.path.clone()).collect();
+    let category_stats = build_category_stats(&file_entries);
+    let breadcrumb = detect_single_chain_breadcrumb(&file_entries);
+    // 媒体伪装包内若仅包含 1 个超大图片（>20MB，常见为双层 MP4->JPG 图种套娃），自动视作套娃外壳延后过滤
+    let has_oversized_polyglot_img = file_count == 1
+        && file_entries[0].size > 20 * 1024 * 1024
+        && matches!(
+            Path::new(&file_entries[0].path)
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref(),
+            Some("jpg" | "jpeg" | "png" | "mp4" | "mkv")
+        );
+    let is_likely_nested_shell =
+        detect_likely_nested_shell(&file_entries) || has_oversized_polyglot_img;
+
+    let comment = build_comment_info(
+        ArchiveFormat::Zip,
+        enc.comment_preview.as_deref(),
+        None,
+        None,
+        path,
+        None,
+    );
+
+    Some(ArchiveInspection {
+        inspected: true,
+        header_encrypted: false,
+        content_encrypted,
+        is_solid: false,
+        file_count,
+        total_uncompressed_size,
+        probe_file,
+        comment,
+        sample_entries,
+        category_stats,
+        breadcrumb,
+        is_likely_nested_shell,
+        entries,
+    })
 }
 
 /// 检查是否存在 Info-ZIP Unicode Path Extra Field (Header ID = 0x7075)

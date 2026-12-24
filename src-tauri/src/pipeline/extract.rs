@@ -5,7 +5,7 @@ use crate::engine::{
     calc_speed, emit_progress, push_log, resolve_effective_codepage, resolve_output_dir,
     AppLogEntry, QueueTask, TaskProgressEvent, TaskStatus, ToolStatus,
 };
-use crate::inspect::encoding::detect_zip_encoding;
+use crate::inspect::encoding::detect_zip_encoding_range;
 use crate::inspect::tree::{
     filter_entries_for_listfile, inspect_archive_tree, ArchiveInspection,
 };
@@ -14,14 +14,18 @@ use crate::password::matcher::{
 };
 use crate::password::store::{load_passwords, record_password_hit};
 use crate::paths::AppPaths;
-use crate::pipeline::flatten::{finalize_extracted_output, sanitize_windows_component};
+use crate::pipeline::flatten::{
+    detect_single_top_folder_name, detect_structured_game_or_app, finalize_extracted_output,
+    is_meaningless_stem, is_single_archive_shell_dir, remove_dir_if_effectively_empty,
+    sanitize_windows_component,
+};
 use crate::pipeline::nested::{compute_file_sha256, evaluate_nested_layer, NestedDecision};
-use crate::scanner::magic::ArchiveFormat;
+use crate::scanner::magic::{ArchiveFormat, EmbeddedPayload};
 use crate::scanner::scan_input_paths;
 use crate::scanner::volumes::{prepare_virtual_volumes, VolumeAssemblyError, VolumeGroupInfo};
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -40,6 +44,7 @@ impl Drop for WorkDirGuard {
 struct LayerInput {
     path: PathBuf,
     format: ArchiveFormat,
+    embedded_payload: Option<EmbeddedPayload>,
     volume_group: Option<VolumeGroupInfo>,
     codepage: Option<u32>,
     initial_inspection: Option<ArchiveInspection>,
@@ -147,7 +152,7 @@ pub async fn run_full_pipeline(
         .await;
         return;
     }
-    let _work_guard = WorkDirGuard(root_work_dir.clone());
+    let work_guard = WorkDirGuard(root_work_dir.clone());
 
     let manual_password_supplied = task_snapshot.password.is_some();
     let mut visited_hashes: HashSet<String> = HashSet::new();
@@ -159,6 +164,7 @@ pub async fn run_full_pipeline(
     let initial_layer = LayerInput {
         path: original_archive_path.clone(),
         format: task_snapshot.format,
+        embedded_payload: task_snapshot.embedded_payload,
         volume_group: task_snapshot.volume_group.clone(),
         codepage,
         initial_inspection: if task_snapshot.inspection.inspected {
@@ -278,14 +284,75 @@ pub async fn run_full_pipeline(
             stopped_for_game_reason,
             filtered_file_count,
         } => {
-            // 最终整理：拍平借父目录防重名 / 剥离单链空壳 + Windows 路径清洗
+            // 智能修正输出目录：
+            // 1) 若开启拍平且非游戏本体，且原包位于“单包空壳子目录”（如 `xss 26.10\26.09\1.mp4`），
+            //    且严格位于拖入根目录 `source_root` 之下 -> 彻底拍平到上层合集目录 `xss 26.10\`！
+            // 2) 否则若原包名为无意义伪装名（如 `1.mp4`）且内层有单一顶层目录 -> 自动以真实目录名命名（防 `1\` 套壳）
+            let mut effective_output_dir = final_output_dir.clone();
+            let mut shell_dir_to_cleanup: Option<PathBuf> = None;
+            let mut fallback_override_name: Option<String> = None;
+
+            let is_game_body = detect_structured_game_or_app(&leaf_dir).is_some();
+
+            if task_snapshot.flatten_output
+                && !is_game_body
+                && task_snapshot.custom_output_name.is_none()
+                && config.output_mode != "custom_dir"
+            {
+                let source_root = Path::new(&task_snapshot.source_root);
+                if is_single_archive_shell_dir(
+                    &original_archive_path,
+                    &task_snapshot.companion_volumes,
+                    source_root,
+                ) {
+                    if let Some(shell_dir) = original_archive_path.parent() {
+                        if let Some(collection_dir) = shell_dir.parent() {
+                            effective_output_dir = collection_dir.to_path_buf();
+                            shell_dir_to_cleanup = Some(shell_dir.to_path_buf());
+                            fallback_override_name = shell_dir
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string());
+                        }
+                    }
+                }
+            }
+
+            if shell_dir_to_cleanup.is_none()
+                && task_snapshot.custom_output_name.is_none()
+                && config.output_mode == "same_dir_folder"
+            {
+                let orig_stem = original_archive_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                if is_meaningless_stem(orig_stem) {
+                    if let Some(inner_top) = detect_single_top_folder_name(&leaf_dir) {
+                        let parent_dir = original_archive_path
+                            .parent()
+                            .unwrap_or_else(|| Path::new("."));
+                        let parent_name = parent_dir
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("");
+                        if parent_name.eq_ignore_ascii_case(&inner_top) {
+                            effective_output_dir = parent_dir.to_path_buf();
+                        } else {
+                            effective_output_dir = parent_dir.join(&inner_top);
+                        }
+                    }
+                }
+            }
+            let effective_output_str = effective_output_dir.to_string_lossy().to_string();
+
+            // 最终整理：拍平借父目录防重名（遇游戏本体自动熔断保护）/ 剥离单链空壳 + Windows 路径清洗
             let fallback_name = task_snapshot
                 .custom_output_name
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .map(sanitize_windows_component)
+                .or_else(|| fallback_override_name.as_deref().map(sanitize_windows_component))
                 .unwrap_or_else(|| {
-                    final_output_dir
+                    effective_output_dir
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_else(|| "extracted".to_string())
@@ -299,7 +366,7 @@ pub async fn run_full_pipeline(
 
             let finalize_res = tokio::task::spawn_blocking({
                 let leaf_c = leaf_dir.clone();
-                let out_c = final_output_dir.clone();
+                let out_c = effective_output_dir.clone();
                 let flatten = task_snapshot.flatten_output;
                 move || {
                     finalize_extracted_output(
@@ -327,7 +394,7 @@ pub async fn run_full_pipeline(
                             speed_bps: 0,
                             current_file: None,
                             engine_used: Some(engine_used),
-                            output_dir: Some(final_output_str),
+                            output_dir: Some(effective_output_str),
                             password_source,
                             message: Some(e),
                         },
@@ -347,7 +414,7 @@ pub async fn run_full_pipeline(
                             speed_bps: 0,
                             current_file: None,
                             engine_used: Some(engine_used),
-                            output_dir: Some(final_output_str),
+                            output_dir: Some(effective_output_str),
                             password_source,
                             message: Some(msg),
                         },
@@ -360,7 +427,7 @@ pub async fn run_full_pipeline(
             // 若因防误拆游戏本体停下，重新扫描最终目录里的真实子包路径，供 UI 一键手动加入队列
             let mut detected_inner_final: Vec<String> = Vec::new();
             if stopped_for_game_reason.is_some() {
-                let out_c = final_output_dir.clone();
+                let out_c = effective_output_dir.clone();
                 if let Ok(found) = tokio::task::spawn_blocking(move || scan_input_paths(&[out_c])).await {
                     detected_inner_final = found
                         .into_iter()
@@ -395,21 +462,34 @@ pub async fn run_full_pipeline(
                 }
             }
             if nested_layers_unpacked > 0 {
-                tags.push(format!("自动解套娃 {} 层", nested_layers_unpacked));
+                tags.push(format!("套娃 {} 层", nested_layers_unpacked));
             }
             if let Some(fc) = filtered_file_count {
-                tags.push(format!("过滤仅解 {} 个文件", fc));
+                tags.push(format!("过滤 {} 项", fc));
             }
-            if task_snapshot.flatten_output {
+            if let Some(ref skip_reason) = fin_stats.skipped_flatten_reason {
+                tags.push("已保护游戏目录（跳过拍平）".to_string());
+                push_log(
+                    &app,
+                    &logs_store,
+                    "warn",
+                    "拍平保护",
+                    format!(
+                        "「{}」{}，已自动跳过拍平以防破坏游戏目录结构",
+                        task_snapshot.file_name, skip_reason
+                    ),
+                )
+                .await;
+            } else if task_snapshot.flatten_output {
                 tags.push(format!(
-                    "已拍平 {} 个文件（重命名 {}）",
+                    "已拍平 {} 文件（重命名 {}）",
                     fin_stats.moved_files, fin_stats.renamed_files
                 ));
             } else if fin_stats.stripped_shell_layers > 0 {
                 tags.push(format!("剥离 {} 层空壳", fin_stats.stripped_shell_layers));
             }
             if let Some(ref stop_reason) = stopped_for_game_reason {
-                tags.push(format!("含子包已停拆"));
+                tags.push("含子包已停拆".to_string());
                 push_log(
                     &app,
                     &logs_store,
@@ -433,7 +513,23 @@ pub async fn run_full_pipeline(
                     tags.push(format!("回收站失败: {e}"));
                 } else {
                     tags.push("原包已入回收站".to_string());
+                    // 先释放 .se_tmp_w_* 临时目录，再检查原单包壳子目录（如 `26.09\`）是否已彻底变空并清理
+                    drop(work_guard);
+                    if let Some(ref shell_dir) = shell_dir_to_cleanup {
+                        if remove_dir_if_effectively_empty(shell_dir) {
+                            push_log(
+                                &app,
+                                &logs_store,
+                                "info",
+                                "拍平",
+                                format!("已彻底拍平并清理空壳子目录：{}", shell_dir.display()),
+                            )
+                            .await;
+                        }
+                    }
                 }
+            } else {
+                drop(work_guard);
             }
 
             let final_msg = if tags.is_empty() {
@@ -442,7 +538,6 @@ pub async fn run_full_pipeline(
                 format!("解压完成（{}）", tags.join(" · "))
             };
 
-            // 更新任务内子包列表并通知前端
             if !detected_inner_final.is_empty() {
                 let mut guard = tasks_store.lock().await;
                 if let Some(item) = guard.iter_mut().find(|t| t.id == task_id) {
@@ -456,7 +551,10 @@ pub async fn run_full_pipeline(
                 &logs_store,
                 "success",
                 "完成",
-                format!("「{}」{} [{}]", task_snapshot.file_name, final_msg, engine_used),
+                format!(
+                    "「{}」{} → {} [{}]",
+                    task_snapshot.file_name, final_msg, effective_output_str, engine_used
+                ),
             )
             .await;
 
@@ -470,7 +568,7 @@ pub async fn run_full_pipeline(
                     speed_bps: 0,
                     current_file: None,
                     engine_used: Some(engine_used),
-                    output_dir: Some(final_output_str),
+                    output_dir: Some(effective_output_str),
                     password_source,
                     message: Some(final_msg),
                 },
@@ -550,11 +648,74 @@ fn execute_layer_recursive<'a>(
             None
         };
 
-        let effective_path = volume_guard
+        let mut effective_path = volume_guard
             .as_ref()
             .map(|g| g.entry_archive_path.clone())
             .unwrap_or_else(|| layer.path.clone());
         let virtual_mode = volume_guard.as_ref().map(|g| g.mode_used.clone());
+
+        // 2.5 若为视频种 / 图种伪装，先将净荷 `[start, end)` 流式切片至目标卷临时目录，再交给 7z/UnRAR
+        let mut sliced_temp_file: Option<PathBuf> = None;
+        if let Some(ep) = layer.embedded_payload {
+            let payload_len = ep.end.saturating_sub(ep.start);
+            push_log(
+                app,
+                logs_store,
+                "info",
+                "剥壳",
+                format!(
+                    "「{}」剥离媒体伪装外壳（净荷偏移 {}..{}，约 {:.1} MB）",
+                    layer
+                        .path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default(),
+                    ep.start,
+                    ep.end,
+                    payload_len as f64 / (1024.0 * 1024.0)
+                ),
+            )
+            .await;
+
+            emit_progress(
+                app,
+                tasks_store,
+                TaskProgressEvent {
+                    id: task_id.to_string(),
+                    status: TaskStatus::Extracting,
+                    progress: 5,
+                    speed_bps: 0,
+                    current_file: None,
+                    engine_used: Some("剥离伪装外壳".to_string()),
+                    output_dir: None,
+                    password_source: None,
+                    message: Some("正在剥离 MP4 / 图种伪装外壳...".to_string()),
+                },
+            )
+            .await;
+
+            let slice_dst = root_work_dir.join(format!(
+                "sl_{}_{}.{}",
+                depth,
+                &uuid::Uuid::new_v4().to_string()[..4],
+                layer.format.canonical_ext()
+            ));
+            let src_c = effective_path.clone();
+            let dst_c = slice_dst.clone();
+            let slice_res = tokio::task::spawn_blocking(move || {
+                slice_file_range(&src_c, &dst_c, ep.start, ep.end)
+            })
+            .await;
+
+            match slice_res {
+                Ok(Ok(())) => {
+                    effective_path = slice_dst.clone();
+                    sliced_temp_file = Some(slice_dst);
+                }
+                Ok(Err(e)) => return LayerResult::Failed(e),
+                Err(e) => return LayerResult::Failed(format!("剥壳线程异常: {e}")),
+            }
+        }
 
         let has_7z = tools.sevenzip_path.as_deref().map(PathBuf::from);
         let has_unrar = tools.unrar_path.as_deref().map(PathBuf::from);
@@ -1023,6 +1184,9 @@ fn execute_layer_recursive<'a>(
         if let Some(lf) = listfile_path {
             let _ = fs::remove_file(lf);
         }
+        if let Some(sl) = sliced_temp_file {
+            let _ = fs::remove_file(sl);
+        }
         drop(volume_guard);
 
         if !outcome.success {
@@ -1056,6 +1220,7 @@ fn execute_layer_recursive<'a>(
                 let next_layer = LayerInput {
                     path: tar_path,
                     format: ArchiveFormat::Tar,
+                    embedded_payload: None,
                     volume_group: None,
                     codepage: layer.codepage,
                     initial_inspection: None,
@@ -1129,8 +1294,9 @@ fn execute_layer_recursive<'a>(
                 let mut total_filtered: Option<usize> = None;
 
                 for inner in archives {
+                    let inner_range = inner.embedded_payload.map(|p| (p.start, p.end));
                     let inner_enc = if inner.format.is_zip() {
-                        detect_zip_encoding(&inner.path, config.prefer_cp932).ok()
+                        detect_zip_encoding_range(&inner.path, config.prefer_cp932, inner_range).ok()
                     } else {
                         None
                     };
@@ -1140,6 +1306,7 @@ fn execute_layer_recursive<'a>(
                     let next_layer = LayerInput {
                         path: inner.path.clone(),
                         format: inner.format,
+                        embedded_payload: inner.embedded_payload,
                         volume_group: inner.volume_group.clone(),
                         codepage: inner_cp,
                         initial_inspection: None,
@@ -1250,4 +1417,39 @@ fn execute_layer_recursive<'a>(
             },
         }
     })
+}
+
+/// 将伪装媒体文件内的真实压缩包区间 `[start, end)` 以 4MB 缓冲高速流式切片输出
+fn slice_file_range(src: &Path, dst: &Path, start: u64, end: u64) -> Result<(), String> {
+    if end <= start {
+        return Err("无效的嵌入压缩包区间".to_string());
+    }
+    let mut reader = fs::File::open(src)
+        .map_err(|e| format!("打开伪装源文件失败 ({}): {e}", src.display()))?;
+    reader
+        .seek(SeekFrom::Start(start))
+        .map_err(|e| format!("定位嵌入压缩包偏移失败: {e}"))?;
+
+    let mut writer = fs::File::create(dst)
+        .map_err(|e| format!("创建临时剥壳文件失败 ({}): {e}", dst.display()))?;
+
+    let mut remaining = end - start;
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(buf.len());
+        let n = reader
+            .read(&mut buf[..to_read])
+            .map_err(|e| format!("读取嵌入压缩包失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        writer
+            .write_all(&buf[..n])
+            .map_err(|e| format!("写入临时剥壳文件失败: {e}"))?;
+        remaining -= n as u64;
+    }
+    writer
+        .flush()
+        .map_err(|e| format!("刷盘临时剥壳文件失败: {e}"))?;
+    Ok(())
 }

@@ -74,7 +74,7 @@ export const PasswordBookModal: React.FC<PasswordBookModalProps> = ({
             <BookKey className="h-4 w-4 text-amber-400" />
             <h2 className="text-sm font-semibold text-white">本地高频密码本</h2>
             <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
-              共 {passwords.length} 条 · 明文 UTF-8 JSON
+              {passwords.length} 条
             </span>
           </div>
           <div className="flex items-center gap-2">
@@ -111,7 +111,7 @@ export const PasswordBookModal: React.FC<PasswordBookModalProps> = ({
               type="text"
               value={newNote}
               onChange={(e) => setNewNote(e.target.value)}
-              placeholder="备注（可选，如 站点/作者）"
+              placeholder="备注"
               className="h-8 w-44 rounded-lg border border-slate-700 bg-slate-950 px-2.5 text-xs text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
             />
             <button
@@ -169,7 +169,7 @@ export const PasswordBookModal: React.FC<PasswordBookModalProps> = ({
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="按密码或备注筛选（自动按历史命中次数降序试密）..."
+              placeholder="搜索密码或备注..."
               className="h-7 w-full rounded-lg border border-slate-800 bg-slate-950/80 pl-8 pr-3 text-xs text-slate-200 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
             />
           </div>
@@ -179,9 +179,7 @@ export const PasswordBookModal: React.FC<PasswordBookModalProps> = ({
         <div className="flex-1 overflow-y-auto px-5 py-3">
           {filtered.length === 0 ? (
             <div className="py-12 text-center text-xs text-slate-500">
-              {passwords.length === 0
-                ? "密码本为空。手动输对加密包密码后会自动记录，也可直接在此添加或批量导入。"
-                : "没有匹配的密码记录"}
+              {passwords.length === 0 ? "暂无密码记录" : "没有匹配结果"}
             </div>
           ) : (
             <table className="w-full border-collapse text-left text-xs">

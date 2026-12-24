@@ -4,11 +4,13 @@ pub mod unrar;
 use crate::config::{AppConfig, FilterPreset};
 use crate::engine::sevenzip::{apply_no_window_std, probe_7z_version};
 use crate::engine::unrar::probe_unrar_version;
-use crate::inspect::encoding::{codepage_for_mode, detect_zip_encoding, EncodingDetection};
+use crate::inspect::encoding::{
+    codepage_for_mode, detect_zip_encoding_range, inspect_embedded_zip_entries, EncodingDetection,
+};
 use crate::inspect::tree::{inspect_archive_tree, ArchiveInspection};
 use crate::paths::AppPaths;
 use crate::pipeline::flatten::sanitize_windows_component;
-use crate::scanner::magic::ArchiveFormat;
+use crate::scanner::magic::{ArchiveFormat, EmbeddedPayload};
 use crate::scanner::volumes::VolumeGroupInfo;
 use crate::scanner::ScannedArchive;
 use serde::{Deserialize, Serialize};
@@ -61,10 +63,14 @@ pub struct QueueTask {
     pub path: String,
     pub file_name: String,
     pub parent_dir: String,
+    /// 拖入时的顶层根目录（拍平剥离单包壳目录时绝不越过此边界）
+    pub source_root: String,
     pub file_size: u64,
     pub format: ArchiveFormat,
     pub format_label: String,
     pub badge: Option<String>,
+    /// 若为视频种 / 图种伪装，记录真实压缩包在原文件中的精确字节区间
+    pub embedded_payload: Option<EmbeddedPayload>,
     pub companion_volumes: Vec<String>,
     pub volume_group: Option<VolumeGroupInfo>,
     pub suspected_slice_count: usize,
@@ -294,8 +300,9 @@ pub fn build_queue_task(
     tools: &ToolStatus,
     default_preset: Option<&FilterPreset>,
 ) -> QueueTask {
+    let payload_tuple = scanned.embedded_payload.map(|p| (p.start, p.end));
     let encoding_detection = if scanned.format.is_zip() {
-        detect_zip_encoding(&scanned.path, config.prefer_cp932)
+        detect_zip_encoding_range(&scanned.path, config.prefer_cp932, payload_tuple)
             .unwrap_or_else(|_| EncodingDetection::default_non_zip())
     } else {
         EncodingDetection::default_non_zip()
@@ -307,7 +314,14 @@ pub fn build_queue_task(
         .map(|v| v.needs_virtual_assembly)
         .unwrap_or(false);
 
-    let inspection = if !needs_virtual {
+    let inspection = if let Some(ep) = scanned.embedded_payload {
+        if scanned.format.is_zip() {
+            inspect_embedded_zip_entries(&scanned.path, ep.start, ep.end, &encoding_detection)
+                .unwrap_or_default()
+        } else {
+            ArchiveInspection::default()
+        }
+    } else if !needs_virtual {
         inspect_archive_tree(
             tools.sevenzip_path.as_deref().map(Path::new),
             tools.sevenzip_supports_mcp,
@@ -373,10 +387,12 @@ pub fn build_queue_task(
         path: scanned.path.to_string_lossy().to_string(),
         file_name: scanned.file_name,
         parent_dir: scanned.parent_dir,
+        source_root: scanned.source_root.to_string_lossy().to_string(),
         file_size: scanned.file_size,
         format: scanned.format,
         format_label: scanned.format.label().to_string(),
         badge: scanned.badge,
+        embedded_payload: scanned.embedded_payload,
         companion_volumes: scanned
             .companion_volumes
             .into_iter()

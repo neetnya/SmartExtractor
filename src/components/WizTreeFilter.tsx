@@ -123,11 +123,10 @@ export const WizTreeFilter: React.FC<WizTreeFilterProps> = ({
         </button>
       </div>
 
-      {/* 套娃外壳提示 */}
       {task.inspection.isLikelyNestedShell && (
-        <div className="flex items-start gap-1.5 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-2 text-[11px] text-sky-200">
-          <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-400" />
-          <span>检测到真套娃外壳：下方过滤规则不会过滤中间层压缩包，将自动延后作用于最内层内容。</span>
+        <div className="flex items-center gap-1.5 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1.5 text-[11px] text-sky-200">
+          <Sparkles className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+          <span>套娃外壳：过滤规则自动延后至最内层生效</span>
         </div>
       )}
 
@@ -221,7 +220,7 @@ export const WizTreeFilter: React.FC<WizTreeFilterProps> = ({
             );
           })}
           <div className="flex items-center justify-between border-t border-slate-800/80 pt-1.5 text-[10px] text-slate-400">
-            <span>将解压（未勾选绝不落盘）</span>
+            <span>已选</span>
             <span className="font-mono text-indigo-300">
               {selectedSummary.count} 个 · {formatBytes(selectedSummary.size)}
             </span>
@@ -229,28 +228,21 @@ export const WizTreeFilter: React.FC<WizTreeFilterProps> = ({
         </div>
       ) : (
         <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3 text-[11px] text-slate-500">
-          {task.inspection.headerEncrypted
-            ? "加密头解锁后将自动展示类型体积分布；现在仍可预设过滤条件（如「只要视频」）。"
-            : "尚未读取到文件列表（可点击右上刷新，或直接预设过滤条件）。"}
+          {task.inspection.headerEncrypted ? "加密头解锁后显示文件分布" : "暂无文件列表"}
         </div>
       )}
 
       {/* 拍平输出开关 */}
-      <label className="flex cursor-pointer items-start justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/70 p-2.5 transition hover:border-slate-700">
-        <div className="flex items-start gap-2">
-          <Layers2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-400" />
-          <div>
-            <div className="text-[11px] font-medium text-slate-200">拍平输出（借父目录防重名）</div>
-            <div className="mt-0.5 text-[10px] leading-relaxed text-slate-500">
-              去除深层目录；遇 <code className="text-slate-400">1.mp4</code> 等无意义名时自动借语义父目录重命名并编号防冲突。
-            </div>
-          </div>
-        </div>
+      <label className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/70 px-3 py-2 transition hover:border-slate-700">
+        <span className="flex items-center gap-2 text-[11px] font-medium text-slate-200">
+          <Layers2 className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+          拍平输出
+        </span>
         <input
           type="checkbox"
           checked={task.flattenOutput}
           onChange={(e) => onUpdateOptions(task.id, { flattenOutput: e.target.checked })}
-          className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-indigo-500"
+          className="h-3.5 w-3.5 shrink-0 accent-indigo-500"
         />
       </label>
     </div>
