@@ -550,6 +550,7 @@ pub fn inspect_embedded_zip_entries(
         category_stats,
         breadcrumb,
         is_likely_nested_shell,
+        inspected_codepage: enc.codepage,
         entries,
     })
 }

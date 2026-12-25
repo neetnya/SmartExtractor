@@ -10,8 +10,9 @@ use crate::config::{
     init_portable_data_files, load_presets, save_presets, AppConfig, FilterPreset, PasswordEntry,
 };
 use crate::engine::{
-    build_queue_task, detect_tools, push_log, resolve_effective_codepage, AppLogEntry, QueueTask,
-    TaskStatus, ToolStatus,
+    build_queue_task_fast, compute_suggested_breadcrumb_name, detect_tools, emit_progress,
+    push_log, resolve_effective_codepage, resolve_inspect_entry_path, AppLogEntry, QueueTask,
+    TaskProgressEvent, TaskStatus, ToolStatus,
 };
 use crate::inspect::encoding::{detect_zip_encoding_range, inspect_embedded_zip_entries};
 use crate::inspect::tree::inspect_archive_tree;
@@ -19,12 +20,15 @@ use crate::password::store::{
     bulk_import_passwords, load_passwords, remove_password, upsert_password,
 };
 use crate::paths::{show_native_error_box, AppPaths};
-use crate::pipeline::extract::run_full_pipeline;
+use crate::pipeline::extract::{run_full_pipeline, ConcurrencyGate};
 use crate::scanner::scan_input_paths;
-use crate::scanner::volumes::{is_standard_volume_naming, VolumeGroupInfo};
+use crate::scanner::volumes::{
+    cleanup_orphan_temp_dirs, is_standard_volume_naming, VolumeGroupInfo,
+};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tokio::sync::{Mutex, Semaphore};
 
@@ -34,6 +38,8 @@ pub struct AppState {
     pub tools: Mutex<ToolStatus>,
     pub tasks: Arc<Mutex<Vec<QueueTask>>>,
     pub logs: Arc<Mutex<Vec<AppLogEntry>>>,
+    pub concurrency_gate: Arc<ConcurrencyGate>,
+    pub pending_cli_paths: Mutex<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -46,6 +52,7 @@ pub struct BootstrapPayload {
     pub passwords: Vec<PasswordEntry>,
     pub presets: Vec<FilterPreset>,
     pub logs: Vec<AppLogEntry>,
+    pub pending_cli_paths: Vec<String>,
 }
 
 #[tauri::command]
@@ -56,6 +63,10 @@ async fn get_bootstrap(state: State<'_, AppState>) -> Result<BootstrapPayload, S
     let logs = state.logs.lock().await.clone();
     let passwords = load_passwords(&state.paths).unwrap_or_default();
     let presets = load_presets(&state.paths).unwrap_or_default();
+    let pending_cli_paths = {
+        let mut cli = state.pending_cli_paths.lock().await;
+        std::mem::take(&mut *cli)
+    };
     Ok(BootstrapPayload {
         paths: state.paths.clone(),
         config,
@@ -64,6 +75,7 @@ async fn get_bootstrap(state: State<'_, AppState>) -> Result<BootstrapPayload, S
         passwords,
         presets,
         logs,
+        pending_cli_paths,
     })
 }
 
@@ -100,6 +112,7 @@ async fn update_config(
 ) -> Result<AppConfig, String> {
     new_config.sanitize();
     new_config.save(&state.paths)?;
+    state.concurrency_gate.set_limit(new_config.concurrency);
     let mut guard = state.config.lock().await;
     *guard = new_config.clone();
     Ok(new_config)
@@ -190,7 +203,7 @@ async fn add_paths_to_queue(
         let scanned = scan_input_paths(&path_bufs);
         scanned
             .into_iter()
-            .map(|s| build_queue_task(s, &config, &tools, default_preset.as_ref()))
+            .map(|s| build_queue_task_fast(s, &config, default_preset.as_ref()))
             .collect::<Vec<_>>()
     })
     .await
@@ -208,6 +221,80 @@ async fn add_paths_to_queue(
         }
     }
     drop(guard);
+
+    // 后台受控并发（最多 4 路）异步补全目录树、WizTree 与注释，避免大批量拖入阻塞 UI
+    let to_inspect: Vec<QueueTask> = added
+        .iter()
+        .filter(|t| {
+            let needs_virtual = t
+                .volume_group
+                .as_ref()
+                .map(|v| v.needs_virtual_assembly)
+                .unwrap_or(false);
+            !t.inspection.inspected && t.embedded_payload.is_none() && !needs_virtual
+        })
+        .cloned()
+        .collect();
+
+    if !to_inspect.is_empty() {
+        let app_bg = app.clone();
+        let tasks_bg = state.tasks.clone();
+        let cfg_bg = state.config.lock().await.clone();
+        let tools_bg = tools.clone();
+        tokio::spawn(async move {
+            let sem = Arc::new(Semaphore::new(4));
+            for snapshot in to_inspect {
+                let Ok(permit) = sem.clone().acquire_owned().await else {
+                    break;
+                };
+                let app_i = app_bg.clone();
+                let tasks_i = tasks_bg.clone();
+                let cfg_i = cfg_bg.clone();
+                let tools_i = tools_bg.clone();
+                tokio::spawn(async move {
+                    let _p = permit;
+                    let task_id = snapshot.id.clone();
+                    let entry_path = resolve_inspect_entry_path(
+                        Path::new(&snapshot.path),
+                        snapshot.format,
+                        snapshot.volume_group.as_ref(),
+                    );
+                    let cp = resolve_effective_codepage(&snapshot, &cfg_i);
+                    let fmt = snapshot.format;
+                    let pwd = snapshot.password.clone();
+                    let zip_cmt = snapshot.encoding_detection.comment_preview.clone();
+                    let insp = tokio::task::spawn_blocking(move || {
+                        inspect_archive_tree(
+                            tools_i.sevenzip_path.as_deref().map(Path::new),
+                            tools_i.sevenzip_supports_mcp,
+                            tools_i.unrar_path.as_deref().map(Path::new),
+                            &entry_path,
+                            fmt,
+                            cp,
+                            pwd.as_deref(),
+                            zip_cmt.as_deref(),
+                        )
+                    })
+                    .await;
+
+                    if let Ok(insp) = insp {
+                        let mut guard = tasks_i.lock().await;
+                        if let Some(item) = guard.iter_mut().find(|t| t.id == task_id) {
+                            // 若任务已进入解压或已完成，避免覆盖解锁后的最新目录树
+                            if item.status == TaskStatus::Pending && !item.inspection.inspected {
+                                if !item.custom_output_name_is_manual {
+                                    item.custom_output_name =
+                                        compute_suggested_breadcrumb_name(&insp);
+                                }
+                                item.inspection = insp;
+                                let _ = app_i.emit("task-updated", item.clone());
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    }
 
     if !added.is_empty() {
         push_log(
@@ -241,7 +328,11 @@ async fn inspect_task_now(
     };
 
     let codepage = resolve_effective_codepage(&snapshot, &config);
-    let path = PathBuf::from(&snapshot.path);
+    let path = resolve_inspect_entry_path(
+        Path::new(&snapshot.path),
+        snapshot.format,
+        snapshot.volume_group.as_ref(),
+    );
     let fmt = snapshot.format;
     let pwd = snapshot.password.clone();
     let zip_cmt = snapshot.encoding_detection.comment_preview.clone();
@@ -275,6 +366,9 @@ async fn inspect_task_now(
         .iter_mut()
         .find(|t| t.id == task_id)
         .ok_or_else(|| "任务不存在".to_string())?;
+    if !task.custom_output_name_is_manual {
+        task.custom_output_name = compute_suggested_breadcrumb_name(&insp);
+    }
     task.inspection = insp;
     Ok(task.clone())
 }
@@ -296,7 +390,11 @@ async fn redetect_task_encoding(
             .find(|t| t.id == task_id)
             .ok_or_else(|| "任务不存在".to_string())?;
         (
-            PathBuf::from(&task.path),
+            resolve_inspect_entry_path(
+                Path::new(&task.path),
+                task.format,
+                task.volume_group.as_ref(),
+            ),
             task.format.is_zip(),
             task.file_name.clone(),
             task.embedded_payload,
@@ -327,6 +425,8 @@ async fn redetect_task_encoding(
             .ok_or_else(|| "任务不存在".to_string())?;
         let cmt_text = detected.comment_preview.clone();
         task.encoding_detection = detected;
+        // 编码探测结果更新后失效旧目录树缓存，确保后续过滤与解压使用最新编码
+        task.inspection.inspected = false;
         if let Some(ref cmt) = cmt_text {
             task.inspection.comment = crate::inspect::comment::build_comment_info(
                 task.format,
@@ -363,7 +463,11 @@ async fn set_task_encoding_override(
         .iter_mut()
         .find(|t| t.id == task_id)
         .ok_or_else(|| "任务不存在".to_string())?;
-    task.encoding_override = encoding_override;
+    if task.encoding_override != encoding_override {
+        task.encoding_override = encoding_override;
+        // 编码切换后在解压时按新代码页重读目录树，防止 `@listfile.txt` 失配
+        task.inspection.inspected = false;
+    }
     Ok(task.clone())
 }
 
@@ -422,11 +526,13 @@ async fn update_task_options(
     }
     if let Some(custom_name) = custom_output_name {
         let trimmed = custom_name.trim().to_string();
-        task.custom_output_name = if trimmed.is_empty() {
-            None
+        if trimmed.is_empty() {
+            task.custom_output_name = None;
+            task.custom_output_name_is_manual = false;
         } else {
-            Some(trimmed)
-        };
+            task.custom_output_name = Some(trimmed);
+            task.custom_output_name_is_manual = true;
+        }
     }
 
     Ok(task.clone())
@@ -589,7 +695,7 @@ async fn clear_all_tasks(
         guard.retain(|t| {
             matches!(
                 t.status,
-                TaskStatus::Extracting | TaskStatus::ProbingPassword
+                TaskStatus::Queued | TaskStatus::Extracting | TaskStatus::ProbingPassword
             )
         });
         let removed = before.saturating_sub(guard.len());
@@ -642,11 +748,13 @@ async fn start_extraction(
             if selected
                 && !matches!(
                     task.status,
-                    TaskStatus::Extracting | TaskStatus::ProbingPassword
+                    TaskStatus::Queued | TaskStatus::Extracting | TaskStatus::ProbingPassword
                 )
             {
                 task.status = TaskStatus::Queued;
                 task.progress = 0;
+                task.speed_bps = 0;
+                task.current_file = None;
                 task.message = Some("排队中...".to_string());
                 ids.push(task.id.clone());
             }
@@ -659,20 +767,39 @@ async fn start_extraction(
     }
 
     let count = target_ids.len();
-    let semaphore = Arc::new(Semaphore::new(config.concurrency.clamp(1, 8)));
+    state.concurrency_gate.set_limit(config.concurrency);
+    let gate = state.concurrency_gate.clone();
     let tasks_store = state.tasks.clone();
     let logs_store = state.logs.clone();
 
     for id in target_ids {
+        // 立即向前端推送 Queued 状态，避免等待并发槽期间 UI 停留在「等待解压」
+        emit_progress(
+            &app,
+            &tasks_store,
+            TaskProgressEvent {
+                id: id.clone(),
+                status: TaskStatus::Queued,
+                progress: 0,
+                speed_bps: 0,
+                current_file: None,
+                engine_used: None,
+                output_dir: None,
+                password_source: None,
+                message: Some("排队中...".to_string()),
+            },
+        )
+        .await;
+
         let app_c = app.clone();
         let paths_c = paths.clone();
         let store_c = tasks_store.clone();
         let logs_c = logs_store.clone();
-        let sem_c = semaphore.clone();
+        let gate_c = gate.clone();
         let tools_c = tools.clone();
         let cfg_c = config.clone();
         tokio::spawn(async move {
-            run_full_pipeline(app_c, paths_c, store_c, logs_c, sem_c, id, tools_c, cfg_c).await;
+            run_full_pipeline(app_c, paths_c, store_c, logs_c, gate_c, id, tools_c, cfg_c).await;
         });
     }
 
@@ -681,14 +808,17 @@ async fn start_extraction(
 
 #[tauri::command]
 fn open_in_explorer(target_path: String) -> Result<(), String> {
-    let path = Path::new(&target_path);
+    let normalized = target_path.replace('/', "\\");
+    let path = Path::new(&normalized);
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
         let mut cmd = std::process::Command::new("explorer.exe");
         if path.is_file() {
-            cmd.arg(format!("/select,{}", target_path));
+            // 使用 raw_arg 构造 `/select,"<path>"`，避免路径含空格或逗号时 explorer.exe 解析失效
+            cmd.raw_arg(format!("/select,\"{}\"", normalized.replace('"', "")));
         } else if path.is_dir() {
-            cmd.arg(&target_path);
+            cmd.arg(&normalized);
         } else if let Some(parent) = path.parent() {
             cmd.arg(parent);
         } else {
@@ -748,12 +878,25 @@ pub fn run() {
         ),
     };
 
+    let initial_cli_args: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|arg| !arg.starts_with('-') && Path::new(arg).exists())
+        .collect();
+
+    // 后台清理上次异常崩溃遗留的 6 小时以上孤儿临时目录
+    std::thread::spawn(|| {
+        let _ = cleanup_orphan_temp_dirs(&std::env::temp_dir(), Duration::from_secs(6 * 3600));
+    });
+
+    let concurrency_gate = Arc::new(ConcurrencyGate::new(config.concurrency));
     let app_state = AppState {
         paths,
         config: Mutex::new(config),
         tools: Mutex::new(tools),
         tasks: Arc::new(Mutex::new(Vec::new())),
         logs: Arc::new(Mutex::new(vec![startup_log])),
+        concurrency_gate,
+        pending_cli_paths: Mutex::new(initial_cli_args),
     };
 
     tauri::Builder::default()
@@ -782,18 +925,6 @@ pub fn run() {
                     .center()
                     .data_directory(paths_for_setup.webview2_dir.clone())
                     .build()?;
-
-            let initial_args: Vec<String> = std::env::args()
-                .skip(1)
-                .filter(|arg| !arg.starts_with('-') && Path::new(arg).exists())
-                .collect();
-            if !initial_args.is_empty() {
-                let app_handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-                    let _ = app_handle.emit("cli-open-paths", initial_args);
-                });
-            }
 
             let _ = window;
             Ok(())

@@ -57,6 +57,9 @@ pub struct ArchiveInspection {
     pub breadcrumb: BreadcrumbInfo,
     /// 预判是否为真套娃外壳（若是，WizTree 过滤自动延后至最内层生效）
     pub is_likely_nested_shell: bool,
+    /// 记录本次预读使用的代码页（若用户后续修改编码设置，管道会比对并自动重新预读防 `@listfile.txt` 失配）
+    #[serde(skip_serializing, default)]
+    pub inspected_codepage: Option<u32>,
     /// 完整条目仅留存 Rust 内存用于生成 @listfile.txt，不向前端全量序列化避免大包 IPC 卡顿
     #[serde(skip_serializing, default)]
     pub entries: Vec<ArchiveEntry>,
@@ -426,6 +429,7 @@ fn inspect_via_7z(
             header_encrypted: true,
             content_encrypted: true,
             comment,
+            inspected_codepage: codepage,
             ..Default::default()
         });
     }
@@ -464,6 +468,7 @@ fn inspect_via_7z(
         category_stats,
         breadcrumb,
         is_likely_nested_shell,
+        inspected_codepage: codepage,
         entries,
     })
 }
@@ -596,6 +601,7 @@ fn inspect_rar_via_unrar(
         category_stats,
         breadcrumb,
         is_likely_nested_shell,
+        inspected_codepage: None,
         entries,
     }
 }

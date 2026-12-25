@@ -61,6 +61,8 @@ pub struct FinalizeStats {
     pub stripped_shell_layers: usize,
     /// 若检测到游戏/软件本体而自动跳过拍平保护目录结构，记录原因
     pub skipped_flatten_reason: Option<String>,
+    /// 本次实际落盘的目标文件绝对路径列表（用于防误拆二次扫描，避免 `same_dir_direct` 误扫父目录其他包）
+    pub moved_destinations: Vec<PathBuf>,
 }
 
 /// Windows 文件名/目录段安全清洗：
@@ -93,17 +95,30 @@ pub fn sanitize_windows_component(raw: &str) -> String {
     }
 }
 
-/// 对超过 235 字符的 Windows 路径自动附加 `\\?\` 扩展前缀兜底 MAX_PATH
+/// 对超过 235 UTF-16 字符的 Windows 绝对路径自动规范斜杠并附加 `\\?\` 扩展前缀兜底 MAX_PATH
+/// 注意：Windows `\\?\` 禁用路径归一化，因此必须将 `/` 转为 `\` 且仅用于无 `.`/`..` 的绝对路径。
 #[cfg(target_os = "windows")]
 pub fn to_extended_path(path: &Path) -> PathBuf {
-    let s = path.to_string_lossy();
-    if s.starts_with(r"\\?\") || s.len() < 235 {
+    let raw = path.to_string_lossy();
+    if raw.starts_with(r"\\?\") {
         return path.to_path_buf();
     }
-    if let Some(unc_rest) = s.strip_prefix(r"\\") {
+    let normalized = raw.replace('/', "\\");
+    if normalized.encode_utf16().count() < 235 {
+        return PathBuf::from(&normalized);
+    }
+    let norm_path = Path::new(&normalized);
+    if !norm_path.is_absolute()
+        || norm_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return PathBuf::from(&normalized);
+    }
+    if let Some(unc_rest) = normalized.strip_prefix(r"\\") {
         PathBuf::from(format!(r"\\?\UNC\{unc_rest}"))
     } else {
-        PathBuf::from(format!(r"\\?\{s}"))
+        PathBuf::from(format!(r"\\?\{normalized}"))
     }
 }
 
@@ -327,7 +342,13 @@ pub fn finalize_extracted_output(
 
     if flatten {
         if let Some(game_reason) = detect_structured_game_or_app(work_dir) {
-            let mut stats = finalize_structured(work_dir, target_dir, strip_shell_layers)?;
+            // 游戏/软件目录保护：最多剥离 1 层与目标目录同级的外壳，严禁深剥破坏如 `bin/` 等内部子目录
+            let safe_strip = if strip_shell_layers == 0 {
+                1
+            } else {
+                strip_shell_layers.min(1)
+            };
+            let mut stats = finalize_structured(work_dir, target_dir, safe_strip)?;
             stats.skipped_flatten_reason = Some(game_reason);
             return Ok(stats);
         }
@@ -391,6 +412,7 @@ fn finalize_flattened(
             renamed_files: 0,
             stripped_shell_layers: 0,
             skipped_flatten_reason: None,
+            moved_destinations: Vec::new(),
         });
     }
 
@@ -456,6 +478,7 @@ fn finalize_flattened(
     let mut group_counters: HashMap<(String, String), usize> = HashMap::new();
     let mut moved_files = 0usize;
     let mut renamed_files = 0usize;
+    let mut moved_destinations = Vec::with_capacity(plans.len());
 
     for plan in plans {
         let key = (
@@ -478,6 +501,7 @@ fn finalize_flattened(
                 != plan.src.file_name().map(|n| n.to_string_lossy().to_string());
 
         move_file_same_vol_or_copy(&plan.src, &dst)?;
+        moved_destinations.push(dst);
         moved_files += 1;
         if final_name_changed {
             renamed_files += 1;
@@ -489,6 +513,7 @@ fn finalize_flattened(
         renamed_files,
         stripped_shell_layers: 0,
         skipped_flatten_reason: None,
+        moved_destinations,
     })
 }
 
@@ -499,11 +524,7 @@ fn finalize_structured(
 ) -> Result<FinalizeStats, String> {
     let mut effective_root = work_dir.to_path_buf();
     let mut stripped = 0usize;
-    let strip_limit = if max_strip_layers == 0 {
-        8
-    } else {
-        max_strip_layers
-    };
+    let strip_limit = max_strip_layers;
 
     while stripped < strip_limit {
         let Ok(rd) = fs::read_dir(&effective_root) else {
@@ -533,6 +554,7 @@ fn finalize_structured(
 
     let mut moved_files = 0usize;
     let mut renamed_files = 0usize;
+    let mut moved_destinations = Vec::new();
 
     for entry in WalkDir::new(&effective_root)
         .follow_links(false)
@@ -573,6 +595,7 @@ fn finalize_structured(
         }
 
         move_file_same_vol_or_copy(src, &dst)?;
+        moved_destinations.push(dst);
         moved_files += 1;
     }
 
@@ -581,6 +604,7 @@ fn finalize_structured(
         renamed_files,
         stripped_shell_layers: stripped,
         skipped_flatten_reason: None,
+        moved_destinations,
     })
 }
 
@@ -706,5 +730,46 @@ mod tests {
         assert!(!sub.exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preserves_nested_bin_dir_under_game_protection_and_respects_zero_strip() {
+        let base = std::env::temp_dir().join(format!("se_game_bin_{}", uuid::Uuid::new_v4()));
+        let work = base.join("work");
+        let out = base.join("out");
+        let bin_dir = work.join("MyGame").join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(bin_dir.join("Game.exe"), b"MZ").unwrap();
+
+        let stats = finalize_extracted_output(&work, &out, true, 0, "MyGame").unwrap();
+        assert!(stats.skipped_flatten_reason.is_some());
+        // 仅剥离外层 MyGame，保留内部 bin/ 目录结构
+        assert!(out.join("bin").join("Game.exe").exists());
+        assert!(!out.join("Game.exe").exists());
+
+        // strip_shell_layers == 0 且 flatten == false 时不剥离任何目录
+        let work2 = base.join("work2");
+        let out2 = base.join("out2");
+        fs::create_dir_all(work2.join("TopFolder")).unwrap();
+        fs::write(work2.join("TopFolder").join("note.txt"), b"hi").unwrap();
+        let stats2 = finalize_extracted_output(&work2, &out2, false, 0, "TopFolder").unwrap();
+        assert_eq!(stats2.stripped_shell_layers, 0);
+        assert!(out2.join("TopFolder").join("note.txt").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn extended_path_normalizes_slashes_and_skips_relative_paths() {
+        let long_abs = format!("D:/a/{}/file.txt", "sub/".repeat(70));
+        let ext = to_extended_path(Path::new(&long_abs));
+        let ext_s = ext.to_string_lossy();
+        assert!(ext_s.starts_with(r"\\?\D:\"));
+        assert!(!ext_s.contains('/'));
+
+        let long_rel = format!("relative/{}/file.txt", "sub/".repeat(70));
+        let rel_res = to_extended_path(Path::new(&long_rel));
+        assert!(!rel_res.to_string_lossy().starts_with(r"\\?\"));
     }
 }

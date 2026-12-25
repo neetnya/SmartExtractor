@@ -91,6 +91,8 @@ pub struct QueueTask {
     pub flatten_output: bool,
     /// 面包屑单选/多选拼名或用户微调的最终输出文件夹/基础名
     pub custom_output_name: Option<String>,
+    /// 区分 `custom_output_name` 是用户手动指定还是系统面包屑自动推荐（防屏蔽单包空壳上提与无意义名修正）
+    pub custom_output_name_is_manual: bool,
     /// 聪明套娃防误拆停下时发现的内层子压缩包路径（可一键加入队列手动解压）
     pub inner_archives_detected: Vec<String>,
     pub password: Option<String>,
@@ -286,30 +288,59 @@ fn query_registry_install_dir(_key: &str) -> Option<String> {
     None
 }
 
-pub fn build_queue_task(
-    scanned: ScannedArchive,
-    config: &AppConfig,
-    tools: &ToolStatus,
-    default_preset: Option<&FilterPreset>,
-) -> QueueTask {
-    // 标准 WinZip 分卷 ZIP（.z01..zNN + .zip）的中央目录与 EOCD 位于末卷 `.zip`，预读必须指向末卷
-    let inspect_entry_path: PathBuf = if scanned.format.is_zip() {
-        scanned
-            .volume_group
-            .as_ref()
-            .filter(|vg| !vg.needs_virtual_assembly && vg.ordered_paths.len() > 1)
-            .and_then(|vg| {
+/// 计算标准分卷预读入口（WinZip Split ZIP 的中央目录位于末卷 `.zip`）
+pub fn resolve_inspect_entry_path(
+    primary_path: &Path,
+    format: ArchiveFormat,
+    volume_group: Option<&VolumeGroupInfo>,
+) -> PathBuf {
+    if format.is_zip() {
+        if let Some(vg) = volume_group {
+            if !vg.needs_virtual_assembly && vg.ordered_paths.len() > 1 {
                 let pb: Vec<PathBuf> = vg.ordered_paths.iter().map(PathBuf::from).collect();
                 if is_winzip_split_zip(&pb) {
-                    pb.last().cloned()
-                } else {
-                    None
+                    if let Some(last) = pb.last() {
+                        return last.clone();
+                    }
                 }
-            })
-            .unwrap_or_else(|| scanned.path.clone())
+            }
+        }
+    }
+    primary_path.to_path_buf()
+}
+
+/// 根据预读结果计算默认面包屑推荐输出名
+pub fn compute_suggested_breadcrumb_name(inspection: &ArchiveInspection) -> Option<String> {
+    if inspection.breadcrumb.segments.is_empty()
+        || inspection.breadcrumb.suggested_indices.is_empty()
+    {
+        return None;
+    }
+    let joined: Vec<&str> = inspection
+        .breadcrumb
+        .suggested_indices
+        .iter()
+        .filter_map(|&idx| inspection.breadcrumb.segments.get(idx).map(String::as_str))
+        .collect();
+    if joined.is_empty() {
+        None
     } else {
-        scanned.path.clone()
-    };
+        Some(joined.join(" "))
+    }
+}
+
+/// 快速构建队列任务（仅做毫秒级 ZIP 编码与嵌入式 ZIP 零拷贝头解析，不阻塞调用外部 7z/UnRAR 子进程；
+/// 外部子进程目录树预读由后台并发池异步补全并通过 `task-updated` 推送）
+pub fn build_queue_task_fast(
+    scanned: ScannedArchive,
+    config: &AppConfig,
+    default_preset: Option<&FilterPreset>,
+) -> QueueTask {
+    let inspect_entry_path = resolve_inspect_entry_path(
+        &scanned.path,
+        scanned.format,
+        scanned.volume_group.as_ref(),
+    );
 
     let payload_tuple = scanned.embedded_payload.map(|p| (p.start, p.end));
     let encoding_detection = if scanned.format.is_zip() {
@@ -319,12 +350,6 @@ pub fn build_queue_task(
         EncodingDetection::default_non_zip()
     };
 
-    let needs_virtual = scanned
-        .volume_group
-        .as_ref()
-        .map(|v| v.needs_virtual_assembly)
-        .unwrap_or(false);
-
     let inspection = if let Some(ep) = scanned.embedded_payload {
         if scanned.format.is_zip() {
             inspect_embedded_zip_entries(&inspect_entry_path, ep.start, ep.end, &encoding_detection)
@@ -332,18 +357,8 @@ pub fn build_queue_task(
         } else {
             ArchiveInspection::default()
         }
-    } else if !needs_virtual {
-        inspect_archive_tree(
-            tools.sevenzip_path.as_deref().map(Path::new),
-            tools.sevenzip_supports_mcp,
-            tools.unrar_path.as_deref().map(Path::new),
-            &inspect_entry_path,
-            scanned.format,
-            encoding_detection.codepage,
-            None,
-            encoding_detection.comment_preview.as_deref(),
-        )
-    } else {
+    } else if scanned.format.is_zip() && encoding_detection.comment_preview.is_some() {
+        // 先行填充零拷贝 ZIP EOCD 注释预览，完整目录树由后台并发补全
         ArchiveInspection {
             comment: crate::inspect::comment::build_comment_info(
                 scanned.format,
@@ -355,26 +370,11 @@ pub fn build_queue_task(
             ),
             ..Default::default()
         }
+    } else {
+        ArchiveInspection::default()
     };
 
-    // 默认按面包屑智能高亮层生成推荐输出名（若有单链空壳目录）
-    let suggested_name = if !inspection.breadcrumb.segments.is_empty()
-        && !inspection.breadcrumb.suggested_indices.is_empty()
-    {
-        let joined: Vec<&str> = inspection
-            .breadcrumb
-            .suggested_indices
-            .iter()
-            .filter_map(|&idx| inspection.breadcrumb.segments.get(idx).map(String::as_str))
-            .collect();
-        if joined.is_empty() {
-            None
-        } else {
-            Some(joined.join(" "))
-        }
-    } else {
-        None
-    };
+    let suggested_name = compute_suggested_breadcrumb_name(&inspection);
 
     let (selected_categories, exclude_patterns, active_preset_id) = match default_preset {
         Some(p) => (p.categories.clone(), p.exclude_patterns.clone(), p.id.clone()),
@@ -423,6 +423,7 @@ pub fn build_queue_task(
         active_preset_id,
         flatten_output: config.default_flatten,
         custom_output_name: suggested_name,
+        custom_output_name_is_manual: false,
         inner_archives_detected: Vec::new(),
         password: None,
         password_source: None,
@@ -430,6 +431,42 @@ pub fn build_queue_task(
         output_dir: None,
         message: None,
     }
+}
+
+pub fn build_queue_task(
+    scanned: ScannedArchive,
+    config: &AppConfig,
+    tools: &ToolStatus,
+    default_preset: Option<&FilterPreset>,
+) -> QueueTask {
+    let mut task = build_queue_task_fast(scanned, config, default_preset);
+    let needs_virtual = task
+        .volume_group
+        .as_ref()
+        .map(|v| v.needs_virtual_assembly)
+        .unwrap_or(false);
+    if !task.inspection.inspected && task.embedded_payload.is_none() && !needs_virtual {
+        let entry = resolve_inspect_entry_path(
+            Path::new(&task.path),
+            task.format,
+            task.volume_group.as_ref(),
+        );
+        let cp = resolve_effective_codepage(&task, config);
+        task.inspection = inspect_archive_tree(
+            tools.sevenzip_path.as_deref().map(Path::new),
+            tools.sevenzip_supports_mcp,
+            tools.unrar_path.as_deref().map(Path::new),
+            &entry,
+            task.format,
+            cp,
+            task.password.as_deref(),
+            task.encoding_detection.comment_preview.as_deref(),
+        );
+        if !task.custom_output_name_is_manual {
+            task.custom_output_name = compute_suggested_breadcrumb_name(&task.inspection);
+        }
+    }
+    task
 }
 
 pub fn resolve_effective_codepage(task: &QueueTask, config: &AppConfig) -> Option<u32> {
@@ -530,7 +567,9 @@ pub async fn emit_progress(
             item.status = evt.status;
             item.progress = evt.progress;
             item.speed_bps = evt.speed_bps;
-            if evt.current_file.is_some() {
+            if evt.status != TaskStatus::Extracting {
+                item.current_file = None;
+            } else if evt.current_file.is_some() {
                 item.current_file = evt.current_file.clone();
             }
             if evt.engine_used.is_some() {
