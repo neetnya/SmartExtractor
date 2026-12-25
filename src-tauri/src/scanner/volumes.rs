@@ -1,8 +1,12 @@
+use crate::pipeline::flatten::sanitize_windows_component;
 use crate::scanner::magic::ArchiveFormat;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -250,14 +254,35 @@ pub fn is_standard_volume_naming(paths: &[PathBuf], format: ArchiveFormat) -> bo
 
     match format {
         ArchiveFormat::Rar4 | ArchiveFormat::Rar5 => {
-            let all_part_rar = names.iter().all(|n| n.contains(".part") && n.ends_with(".rar"));
-            let old_style = names[0].ends_with(".rar")
-                && names[1..].iter().all(|n| {
-                    n.len() >= 4
-                        && n.as_bytes()[n.len() - 4] == b'.'
-                        && n.as_bytes()[n.len() - 3] == b'r'
-                        && n[n.len() - 2..].chars().all(|c| c.is_ascii_digit())
-                });
+            static PART_RE: OnceLock<Regex> = OnceLock::new();
+            let part_re = PART_RE.get_or_init(|| Regex::new(r"^(.+?)\.part(\d+)\.rar$").unwrap());
+            let parsed_parts: Vec<Option<(String, usize)>> = names
+                .iter()
+                .map(|n| {
+                    let caps = part_re.captures(n)?;
+                    let stem = caps.get(1)?.as_str().to_string();
+                    let idx = caps.get(2)?.as_str().parse::<usize>().ok()?;
+                    Some((stem, idx))
+                })
+                .collect();
+            let all_part_rar = if parsed_parts.iter().all(|p| p.is_some()) {
+                let first_stem = &parsed_parts[0].as_ref().unwrap().0;
+                parsed_parts.iter().enumerate().all(|(i, p)| {
+                    let (stem, idx) = p.as_ref().unwrap();
+                    stem == first_stem && *idx == i + 1
+                })
+            } else {
+                false
+            };
+
+            let old_style = if let Some(stem0) = names[0].strip_suffix(".rar") {
+                names[1..].iter().enumerate().all(|(idx, n)| {
+                    let expected = format!("{stem0}.r{:02}", idx);
+                    n == &expected
+                })
+            } else {
+                false
+            };
             all_part_rar || old_style
         }
         ArchiveFormat::Zip => {
@@ -303,6 +328,8 @@ pub struct VirtualVolumeGuard {
     pub temp_dir: Option<PathBuf>,
     pub entry_archive_path: PathBuf,
     pub mode_used: String,
+    /// 仅当 `rename_in_place` 生效时记录重命名后的新路径列表（与原顺序一一对应），便于同步更新任务与回收站列表
+    pub renamed_paths: Option<Vec<PathBuf>>,
 }
 
 impl Drop for VirtualVolumeGuard {
@@ -341,6 +368,7 @@ pub fn prepare_virtual_volumes(
             temp_dir: None,
             entry_archive_path: ordered_paths[entry_idx].clone(),
             mode_used: "native".to_string(),
+            renamed_paths: None,
         });
     }
 
@@ -348,31 +376,78 @@ pub fn prepare_virtual_volumes(
         .parent()
         .unwrap_or_else(|| Path::new("."));
 
-    // 若用户已明确选择「原地规范化重命名」降级
+    // 若用户已明确选择「原地规范化重命名」降级：用首卷主干命名防撞名，预检冲突并在中途失败时完整回滚
     if fallback_strategy == "rename_in_place" {
-        let mut entry_path = None;
-        for (idx, src) in ordered_paths.iter().enumerate() {
-            let canonical_name =
-                canonical_volume_name(idx, ordered_paths.len(), format, split_zip, "volume");
-            let dst = first_parent.join(&canonical_name);
-            if src != &dst {
-                if dst.exists() {
-                    return Err(VolumeAssemblyError::Io(format!(
-                        "原地重命名冲突，目标已存在: {}",
-                        dst.display()
-                    )));
-                }
-                fs::rename(src, &dst)
-                    .map_err(|e| VolumeAssemblyError::Io(format!("原地重命名失败: {e}")))?;
-            }
-            if idx == entry_idx {
-                entry_path = Some(dst);
+        let base_prefix = ordered_paths[0]
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(sanitize_windows_component)
+            .filter(|s| !s.is_empty() && s != "unnamed")
+            .unwrap_or_else(|| "volume".to_string());
+
+        let targets: Vec<PathBuf> = (0..ordered_paths.len())
+            .map(|idx| {
+                let canonical_name =
+                    canonical_volume_name(idx, ordered_paths.len(), format, split_zip, &base_prefix);
+                first_parent.join(canonical_name)
+            })
+            .collect();
+
+        // 预检目标冲突（目标若存在且不属于本组待原地重命名的源集合，则拒绝执行）
+        let src_set: std::collections::HashSet<&PathBuf> = ordered_paths.iter().collect();
+        for (src, dst) in ordered_paths.iter().zip(targets.iter()) {
+            if src != dst && dst.exists() && !src_set.contains(dst) {
+                return Err(VolumeAssemblyError::Io(format!(
+                    "原地重命名冲突，目标已存在: {}",
+                    dst.display()
+                )));
             }
         }
+
+        // 两阶段重命名避免循环改名覆盖（A->B 且 B->C），任意一步失败自动回滚全部已改动文件
+        let tx_tag = &uuid::Uuid::new_v4().to_string()[..6];
+        let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for (idx, src) in ordered_paths.iter().enumerate() {
+            if src == &targets[idx] {
+                continue;
+            }
+            let tmp = first_parent.join(format!(".se_ren_{tx_tag}_{idx}"));
+            if let Err(e) = fs::rename(src, &tmp) {
+                for (orig, s_tmp) in staged.into_iter().rev() {
+                    let _ = fs::rename(s_tmp, orig);
+                }
+                return Err(VolumeAssemblyError::Io(format!("原地重命名暂存失败: {e}")));
+            }
+            staged.push((src.clone(), tmp));
+        }
+
+        let mut committed: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut stage_iter = staged.into_iter();
+        for (idx, src) in ordered_paths.iter().enumerate() {
+            let dst = &targets[idx];
+            if src == dst {
+                continue;
+            }
+            let (orig, s_tmp) = stage_iter.next().unwrap();
+            if let Err(e) = fs::rename(&s_tmp, dst) {
+                let _ = fs::rename(&s_tmp, &orig);
+                for (c_orig, c_dst) in committed.into_iter().rev() {
+                    let _ = fs::rename(c_dst, c_orig);
+                }
+                for (rem_orig, rem_tmp) in stage_iter {
+                    let _ = fs::rename(rem_tmp, rem_orig);
+                }
+                return Err(VolumeAssemblyError::Io(format!("原地重命名失败（已回滚）: {e}")));
+            }
+            committed.push((orig, dst.clone()));
+        }
+
+        let entry_path = targets[entry_idx].clone();
         return Ok(VirtualVolumeGuard {
             temp_dir: None,
-            entry_archive_path: entry_path.unwrap(),
+            entry_archive_path: entry_path,
             mode_used: "rename_in_place".to_string(),
+            renamed_paths: Some(targets),
         });
     }
 
@@ -400,6 +475,7 @@ pub fn prepare_virtual_volumes(
             temp_dir: Some(copy_base),
             entry_archive_path: entry_path.unwrap(),
             mode_used: "copy_temp".to_string(),
+            renamed_paths: None,
         });
     }
 
@@ -430,6 +506,7 @@ pub fn prepare_virtual_volumes(
         temp_dir: Some(temp_dir),
         entry_archive_path: entry_path.unwrap(),
         mode_used: "hardlink".to_string(),
+        renamed_paths: None,
     })
 }
 
@@ -462,18 +539,32 @@ fn canonical_volume_name(
     }
 }
 
-/// 清理指定目录下崩溃遗留的 `.se_tmp_*` 孤儿临时目录
-pub fn cleanup_orphan_temp_dirs(dir: &Path) -> usize {
+/// 清理指定目录下崩溃遗留的 `.se_tmp_*` 孤儿临时目录（仅清理超过 `min_age` 的目录，避免误伤并发运行中的任务）
+pub fn cleanup_orphan_temp_dirs(dir: &Path, min_age: Duration) -> usize {
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
     };
+    let now = SystemTime::now();
     let mut cleaned = 0;
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
             if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                if name.starts_with(".se_tmp_") && fs::remove_dir_all(&path).is_ok() {
-                    cleaned += 1;
+                if name.starts_with(".se_tmp_") {
+                    let is_old_enough = if min_age.is_zero() {
+                        true
+                    } else {
+                        entry
+                            .metadata()
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .and_then(|mtime| now.duration_since(mtime).ok())
+                            .map(|age| age >= min_age)
+                            .unwrap_or(false)
+                    };
+                    if is_old_enough && fs::remove_dir_all(&path).is_ok() {
+                        cleaned += 1;
+                    }
                 }
             }
         }
@@ -582,6 +673,54 @@ mod tests {
 
         drop(guard);
         assert!(!td.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_rar_standard_naming_prefix_and_sequence() {
+        assert!(is_standard_volume_naming(
+            &[PathBuf::from("game.part1.rar"), PathBuf::from("game.part2.rar")],
+            ArchiveFormat::Rar5
+        ));
+        // 不同前缀或缺卷号不应判为标准命名
+        assert!(!is_standard_volume_naming(
+            &[PathBuf::from("a.part1.rar"), PathBuf::from("b.part2.rar")],
+            ArchiveFormat::Rar5
+        ));
+        assert!(!is_standard_volume_naming(
+            &[PathBuf::from("a.part1.rar"), PathBuf::from("a.part3.rar")],
+            ArchiveFormat::Rar5
+        ));
+        assert!(is_standard_volume_naming(
+            &[PathBuf::from("old.rar"), PathBuf::from("old.r00"), PathBuf::from("old.r01")],
+            ArchiveFormat::Rar4
+        ));
+        assert!(!is_standard_volume_naming(
+            &[PathBuf::from("old.rar"), PathBuf::from("other.r00")],
+            ArchiveFormat::Rar4
+        ));
+    }
+
+    #[test]
+    fn rename_in_place_rejects_conflict_without_modifying_files() {
+        let dir = std::env::temp_dir().join(format!("se_ren_test_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let a = write_temp(&dir, "myvol_a.bin", b"part1");
+        let b = write_temp(&dir, "myvol_b.bin", b"part2");
+        // 制造冲突目标
+        let blocker = write_temp(&dir, "myvol_a.7z.002", b"existing");
+
+        let res = prepare_virtual_volumes(&[a.clone(), b.clone()], ArchiveFormat::SevenZip, "rename_in_place");
+        assert!(res.is_err());
+        assert!(a.exists() && b.exists() && blocker.exists());
+
+        let _ = fs::remove_file(&blocker);
+        let guard = prepare_virtual_volumes(&[a.clone(), b.clone()], ArchiveFormat::SevenZip, "rename_in_place")
+            .expect("rename_in_place should succeed after clearing conflict");
+        let renamed = guard.renamed_paths.as_ref().unwrap();
+        assert_eq!(renamed.len(), 2);
+        assert!(renamed[0].exists() && renamed[1].exists());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -329,15 +329,20 @@ fn find_zip_payload_end(file: &mut File, zip_start: u64, file_len: u64) -> Optio
             let cd_size = u32::from_le_bytes([tail[i + 12], tail[i + 13], tail[i + 14], tail[i + 15]]) as u64;
             let cd_off = u32::from_le_bytes([tail[i + 16], tail[i + 17], tail[i + 18], tail[i + 19]]) as u64;
             let cmt_len = u16::from_le_bytes([tail[i + 20], tail[i + 21]]) as u64;
-            let end_abs = eocd_abs.checked_add(22)?.checked_add(cmt_len)?;
+            let Some(end_abs) = eocd_abs.checked_add(22).and_then(|v| v.checked_add(cmt_len)) else {
+                continue;
+            };
             if end_abs > file_len {
                 continue;
             }
             // 校验中央目录偏移一致性（或 ZIP64 标记 0xFFFFFFFF）
-            if cd_off == 0xFFFF_FFFF
+            let cd_matches = cd_off == 0xFFFF_FFFF
                 || cd_size == 0xFFFF_FFFF
-                || zip_start.checked_add(cd_off)?.checked_add(cd_size)? == eocd_abs
-            {
+                || zip_start
+                    .checked_add(cd_off)
+                    .and_then(|v| v.checked_add(cd_size))
+                    == Some(eocd_abs);
+            if cd_matches {
                 return Some(end_abs);
             }
         }
@@ -363,23 +368,31 @@ fn detect_zip_by_verified_tail_eocd(file: &mut File, file_len: u64) -> Option<Em
             let cd_size = u32::from_le_bytes([tail[i + 12], tail[i + 13], tail[i + 14], tail[i + 15]]) as u64;
             let cd_off = u32::from_le_bytes([tail[i + 16], tail[i + 17], tail[i + 18], tail[i + 19]]) as u64;
             let cmt_len = u16::from_le_bytes([tail[i + 20], tail[i + 21]]) as u64;
-            let end_abs = eocd_abs.checked_add(22)?.checked_add(cmt_len)?;
+            let Some(end_abs) = eocd_abs.checked_add(22).and_then(|v| v.checked_add(cmt_len)) else {
+                continue;
+            };
             if end_abs > file_len || cd_size == 0 || cd_off == 0xFFFF_FFFF || cd_size == 0xFFFF_FFFF
             {
                 continue;
             }
-            let cd_abs = eocd_abs.checked_sub(cd_size)?;
-            let zip_start = cd_abs.checked_sub(cd_off)?;
+            let Some(cd_abs) = eocd_abs.checked_sub(cd_size) else {
+                continue;
+            };
+            let Some(zip_start) = cd_abs.checked_sub(cd_off) else {
+                continue;
+            };
             if zip_start == 0 || zip_start >= cd_abs {
                 continue;
             }
             // 双签名强校验：zip_start 必为 PK\x03\x04，cd_abs 必为 PK\x01\x02
             let mut sig1 = [0u8; 4];
             let mut sig2 = [0u8; 4];
-            file.seek(SeekFrom::Start(zip_start)).ok()?;
-            file.read_exact(&mut sig1).ok()?;
-            file.seek(SeekFrom::Start(cd_abs)).ok()?;
-            file.read_exact(&mut sig2).ok()?;
+            if file.seek(SeekFrom::Start(zip_start)).is_err() || file.read_exact(&mut sig1).is_err() {
+                continue;
+            }
+            if file.seek(SeekFrom::Start(cd_abs)).is_err() || file.read_exact(&mut sig2).is_err() {
+                continue;
+            }
             if sig1 == [0x50, 0x4B, 0x03, 0x04] && sig2 == [0x50, 0x4B, 0x01, 0x02] {
                 return Some(EmbeddedPayload {
                     start: zip_start,
@@ -613,8 +626,11 @@ mod tests {
         data.extend_from_slice(&0u16.to_le_bytes());
         let zip_end = data.len() as u64;
 
-        // 模拟网盘防扫描尾部混淆字节 + mdat
-        data.extend_from_slice(&[0xAA; 128]);
+        // 模拟网盘防扫描尾部混淆字节 + 伪造异常 EOCD + mdat（验证不会因伪 EOCD 提前中断）
+        data.extend_from_slice(&[0xAA; 64]);
+        data.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+        data.extend_from_slice(&[0xFF; 18]);
+        data.extend_from_slice(&[0xAA; 64]);
         data.extend_from_slice(&8u32.to_be_bytes());
         data.extend_from_slice(b"mdat");
 

@@ -9,8 +9,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use volumes::{
-    is_standard_volume_naming, is_winzip_split_zip, natural_sort_key, parse_rar4_volume_info,
-    parse_rar5_volume_info, read_zip_eocd_disk_number, VolumeGroupInfo,
+    has_split_zip_header, is_standard_volume_naming, is_winzip_split_zip, natural_sort_key,
+    parse_rar4_volume_info, parse_rar5_volume_info, read_zip_eocd_disk_number, VolumeGroupInfo,
 };
 use walkdir::WalkDir;
 
@@ -193,15 +193,22 @@ fn scan_single_directory(dir: &Path, files: Vec<(PathBuf, bool, PathBuf)>) -> Ve
         }
     }
     if rar5_numbered.len() > 1 {
-        // 检查是否全为不重复序号的同一组 RAR5 分卷
-        let unique_nums: HashSet<u64> = rar5_numbered.iter().map(|(n, _, _)| *n).collect();
-        if unique_nums.len() == rar5_numbered.len() {
-            rar5_numbered.sort_by_key(|(n, _, _)| *n);
-            let contiguous = rar5_numbered
+        // 按不重复序号归组；若同目录存在多组 RAR5 分卷（含重复 volume_number），按文件名前缀聚类拆分
+        let clusters = cluster_rar5_volumes(rar5_numbered);
+        for mut cluster in clusters {
+            if cluster.len() <= 1 {
+                continue;
+            }
+            let unique_nums: HashSet<u64> = cluster.iter().map(|(n, _, _)| *n).collect();
+            if unique_nums.len() != cluster.len() {
+                continue;
+            }
+            cluster.sort_by_key(|(n, _, _)| *n);
+            let contiguous = cluster
                 .iter()
                 .enumerate()
                 .all(|(i, (n, _, _))| *n == i as u64);
-            let ordered: Vec<PathBuf> = rar5_numbered.into_iter().map(|(_, _, p)| p).collect();
+            let ordered: Vec<PathBuf> = cluster.into_iter().map(|(_, _, p)| p).collect();
             let primary = ordered[0].clone();
             let standard = is_standard_volume_naming(&ordered, ArchiveFormat::Rar5);
             for p in ordered.iter().skip(1) {
@@ -283,23 +290,24 @@ fn scan_single_directory(dir: &Path, files: Vec<(PathBuf, bool, PathBuf)>) -> Ve
         }
     }
     if rar4_vols.len() > 1 {
-        let mut firsts: Vec<PathBuf> = rar4_vols
+        let firsts: Vec<(u64, PathBuf)> = rar4_vols
             .iter()
             .filter(|(is_first, _, _)| *is_first)
-            .map(|(_, _, p)| p.clone())
+            .map(|(_, sz, p)| (*sz, p.clone()))
             .collect();
-        let mut rest: Vec<(u64, PathBuf)> = rar4_vols
+        let rest_all: Vec<(u64, PathBuf)> = rar4_vols
             .iter()
             .filter(|(is_first, _, _)| !*is_first)
             .map(|(_, sz, p)| (*sz, p.clone()))
             .collect();
+
         if firsts.len() == 1 {
+            let mut rest = rest_all;
             rest.sort_by(|a, b| natural_sort_key(&a.1).cmp(&natural_sort_key(&b.1)));
             // 若有明显更小的末卷，放到最后
             let max_sz = rar4_vols.iter().map(|(_, s, _)| *s).max().unwrap_or(0);
             rest.sort_by_key(|(sz, _)| if *sz < max_sz { 1 } else { 0 });
-            let mut ordered = Vec::new();
-            ordered.push(firsts.remove(0));
+            let mut ordered = vec![firsts[0].1.clone()];
             ordered.extend(rest.into_iter().map(|(_, p)| p));
             let primary = ordered[0].clone();
             let standard = is_standard_volume_naming(&ordered, ArchiveFormat::Rar4);
@@ -323,6 +331,54 @@ fn scan_single_directory(dir: &Path, files: Vec<(PathBuf, bool, PathBuf)>) -> Ve
                     fallback_strategy: "auto".to_string(),
                 },
             );
+        } else if firsts.len() > 1 {
+            // 同目录存在多组 RAR4 分卷：按首卷文件名主干/最长公共前缀就近归属后续卷
+            let mut claimed_r4: HashSet<PathBuf> = HashSet::new();
+            for (first_sz, first_path) in &firsts {
+                let f_stem = file_stem_lower(first_path);
+                let mut matched: Vec<(u64, PathBuf)> = rest_all
+                    .iter()
+                    .filter(|(_, p)| {
+                        !claimed_r4.contains(p) && {
+                            let s = file_stem_lower(p);
+                            s == f_stem || common_prefix_len(&f_stem, &s) >= 3
+                        }
+                    })
+                    .cloned()
+                    .collect();
+                if matched.is_empty() {
+                    continue;
+                }
+                for (_, p) in &matched {
+                    claimed_r4.insert(p.clone());
+                }
+                matched.sort_by(|a, b| natural_sort_key(&a.1).cmp(&natural_sort_key(&b.1)));
+                matched.sort_by_key(|(sz, _)| if *sz < *first_sz { 1 } else { 0 });
+                let mut ordered = vec![first_path.clone()];
+                ordered.extend(matched.into_iter().map(|(_, p)| p));
+                let primary = ordered[0].clone();
+                let standard = is_standard_volume_naming(&ordered, ArchiveFormat::Rar4);
+                for p in ordered.iter().skip(1) {
+                    suppressed.insert(p.clone());
+                }
+                volume_groups.insert(
+                    primary,
+                    VolumeGroupInfo {
+                        ordered_paths: ordered
+                            .iter()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .collect(),
+                        confidence: if standard {
+                            "high".to_string()
+                        } else {
+                            "low".to_string()
+                        },
+                        needs_virtual_assembly: !standard,
+                        reason: "RAR4 MHD_FIRSTVOLUME + 前缀聚类归组".to_string(),
+                        fallback_strategy: "auto".to_string(),
+                    },
+                );
+            }
         }
     }
 
@@ -365,7 +421,106 @@ fn scan_single_directory(dir: &Path, files: Vec<(PathBuf, bool, PathBuf)>) -> Ve
         }
     }
 
-    // 5) 乱名 7z / ZIP 首卷 + 同目录等长无魔数切片归组（含 1 个更小末卷）
+    // 4.5) WinZip Split ZIP 专项归组（含 2 卷场景如 `story.z01 + story.zip` / `story.z01 + story.EBUP`）
+    for c in &candidates {
+        if suppressed.contains(&c.path) || volume_groups.contains_key(&c.path) {
+            continue;
+        }
+        if c.magic.format != ArchiveFormat::Zip || !has_split_zip_header(&c.path) {
+            continue;
+        }
+
+        let first_name = file_name_lower(&c.path);
+        let first_stem = file_stem_lower(&c.path);
+
+        // 先匹配同前缀 `.z02..zNN` 切片，其次回退到同目录等长切片（优先同前缀防串包）
+        let mut middle_slices: Vec<PathBuf> = retained_slices
+            .iter()
+            .filter(|(p, sz)| {
+                !claimed_slices.contains(p)
+                    && *sz == c.size
+                    && (file_stem_lower(p) == first_stem
+                        || common_prefix_len(&first_name, &file_name_lower(p)) >= 3)
+            })
+            .map(|(p, _)| p.clone())
+            .collect();
+        if middle_slices.is_empty() {
+            middle_slices = retained_slices
+                .iter()
+                .filter(|(p, sz)| !claimed_slices.contains(p) && *sz == c.size)
+                .map(|(p, _)| p.clone())
+                .collect();
+        }
+        middle_slices.sort_by(|a, b| natural_sort_key(a).cmp(&natural_sort_key(b)));
+
+        let expected_last_disk = (1 + middle_slices.len()) as u16;
+        // 寻找末卷：优先 EOCD `disk_number == expected_last_disk` 且同前缀/最匹配的文件（兼容 2 卷场景）
+        let tail = retained_slices
+            .iter()
+            .filter(|(p, sz)| {
+                !claimed_slices.contains(p)
+                    && !middle_slices.contains(p)
+                    && *sz >= 22
+                    && *sz <= c.size
+            })
+            .filter_map(|(p, _)| {
+                let disk = read_zip_eocd_disk_number(p)?;
+                if disk == expected_last_disk {
+                    let score = if file_stem_lower(p) == first_stem {
+                        1000
+                    } else {
+                        common_prefix_len(&first_name, &file_name_lower(p))
+                    };
+                    Some((score, p.clone()))
+                } else {
+                    None
+                }
+            })
+            .max_by_key(|(score, _)| *score)
+            .map(|(_, p)| p);
+
+        if !middle_slices.is_empty() || tail.is_some() {
+            for p in &middle_slices {
+                claimed_slices.insert(p.clone());
+            }
+            let mut ordered = vec![c.path.clone()];
+            ordered.extend(middle_slices);
+            if let Some(t) = tail {
+                claimed_slices.insert(t.clone());
+                ordered.push(t);
+            }
+            let standard = is_standard_volume_naming(&ordered, ArchiveFormat::Zip);
+            let verified_split_zip = ordered
+                .last()
+                .and_then(|last| read_zip_eocd_disk_number(last))
+                .map(|disk| disk as usize + 1 == ordered.len())
+                .unwrap_or(false);
+
+            volume_groups.insert(
+                c.path.clone(),
+                VolumeGroupInfo {
+                    ordered_paths: ordered
+                        .iter()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .collect(),
+                    confidence: if standard || verified_split_zip {
+                        "high".to_string()
+                    } else {
+                        "low".to_string()
+                    },
+                    needs_virtual_assembly: !standard,
+                    reason: if verified_split_zip {
+                        "WinZip 分卷 ZIP（已通过末卷 EOCD 校验全部卷数）".to_string()
+                    } else {
+                        "WinZip 分卷 ZIP 归组（建议确认排序）".to_string()
+                    },
+                    fallback_strategy: "auto".to_string(),
+                },
+            );
+        }
+    }
+
+    // 5) 乱名 7z / ZIP 首卷 + 同目录等长无魔数切片归组（含 1 个更小末卷；优先同前缀防同体积多包串组）
     for c in &candidates {
         if suppressed.contains(&c.path) || volume_groups.contains_key(&c.path) {
             continue;
@@ -373,12 +528,25 @@ fn scan_single_directory(dir: &Path, files: Vec<(PathBuf, bool, PathBuf)>) -> Ve
         if !matches!(c.magic.format, ArchiveFormat::SevenZip | ArchiveFormat::Zip) {
             continue;
         }
-        // 只对具备一定体积（>= 64KB）或已有等长无魔数切片的文件进行乱名分卷归组
-        let mut equal_slices: Vec<PathBuf> = retained_slices
+        let first_name = file_name_lower(&c.path);
+        let all_equal_slices: Vec<PathBuf> = retained_slices
             .iter()
             .filter(|(p, sz)| !claimed_slices.contains(p) && *sz == c.size)
             .map(|(p, _)| p.clone())
             .collect();
+
+        // 若存在与首卷前缀相似的等长切片，仅取该前缀集合，防止同目录两个等长切分包互相吞并
+        let prefixed_equal: Vec<PathBuf> = all_equal_slices
+            .iter()
+            .filter(|p| common_prefix_len(&first_name, &file_name_lower(p)) >= 3)
+            .cloned()
+            .collect();
+
+        let mut equal_slices = if !prefixed_equal.is_empty() {
+            prefixed_equal
+        } else {
+            all_equal_slices
+        };
 
         if !equal_slices.is_empty() {
             equal_slices.sort_by(|a, b| natural_sort_key(a).cmp(&natural_sort_key(b)));
@@ -387,21 +555,10 @@ fn scan_single_directory(dir: &Path, files: Vec<(PathBuf, bool, PathBuf)>) -> Ve
             }
 
             // 寻找唯一或前缀相似的末卷（0 < size < c.size）
-            let first_name = c
-                .path
-                .file_name()
-                .map(|s| s.to_string_lossy().to_ascii_lowercase())
-                .unwrap_or_default();
             let smaller_candidates: Vec<(PathBuf, usize)> = retained_slices
                 .iter()
                 .filter(|(p, sz)| !claimed_slices.contains(p) && *sz > 0 && *sz < c.size)
-                .map(|(p, _)| {
-                    let sname = p
-                        .file_name()
-                        .map(|s| s.to_string_lossy().to_ascii_lowercase())
-                        .unwrap_or_default();
-                    (p.clone(), common_prefix_len(&first_name, &sname))
-                })
+                .map(|(p, _)| (p.clone(), common_prefix_len(&first_name, &file_name_lower(p))))
                 .collect();
 
             let tail = if smaller_candidates.len() == 1 {
@@ -505,6 +662,38 @@ fn scan_single_directory(dir: &Path, files: Vec<(PathBuf, bool, PathBuf)>) -> Ve
     output
 }
 
+fn file_name_lower(path: &Path) -> String {
+    path.file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn file_stem_lower(path: &Path) -> String {
+    path.file_stem()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// 当同目录存在多个 RAR5 分卷集（出现重复 volume_number）时，按去末尾数字后的前缀聚类拆分
+fn cluster_rar5_volumes(
+    items: Vec<(u64, u64, PathBuf)>,
+) -> Vec<Vec<(u64, u64, PathBuf)>> {
+    let unique_nums: HashSet<u64> = items.iter().map(|(n, _, _)| *n).collect();
+    if unique_nums.len() == items.len() {
+        return vec![items];
+    }
+
+    let mut groups: BTreeMap<String, Vec<(u64, u64, PathBuf)>> = BTreeMap::new();
+    for item in items {
+        let stem = file_stem_lower(&item.2);
+        let key = stem
+            .trim_end_matches(|c: char| c.is_ascii_digit() || matches!(c, '_' | '-' | '.' | ' '))
+            .to_string();
+        groups.entry(key).or_default().push(item);
+    }
+    groups.into_values().collect()
+}
+
 fn common_prefix_len(a: &str, b: &str) -> usize {
     a.chars()
         .zip(b.chars())
@@ -539,4 +728,65 @@ fn parse_numeric_slice(path: &Path) -> Option<(String, u32)> {
     let stem = caps.get(1)?.as_str().to_string();
     let idx = caps.get(2)?.as_str().parse::<u32>().ok()?;
     Some((stem, idx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn groups_two_volume_winzip_split_zip() {
+        let dir = std::env::temp_dir().join(format!("se_2vol_szip_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let z01 = dir.join("album.z01");
+        let mut z01_bytes = vec![0x50, 0x4B, 0x07, 0x08];
+        z01_bytes.resize(1024, 0x11);
+        fs::write(&z01, &z01_bytes).unwrap();
+
+        let tail = dir.join("album.zip");
+        let mut tail_bytes = vec![0u8; 64];
+        // EOCD with disk_number = 1 (2 volumes total)
+        tail_bytes.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06, 0x01, 0x00, 0x01, 0x00]);
+        tail_bytes.extend_from_slice(&[0u8; 14]);
+        fs::write(&tail, &tail_bytes).unwrap();
+
+        let scanned = scan_input_paths(&[dir.clone()]);
+        assert_eq!(scanned.len(), 1);
+        let vg = scanned[0].volume_group.as_ref().expect("2-vol split zip must be grouped");
+        assert_eq!(vg.ordered_paths.len(), 2);
+        assert_eq!(vg.confidence, "high");
+        assert!(!vg.needs_virtual_assembly);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clusters_two_rar5_volume_sets_in_same_directory() {
+        let dir = std::env::temp_dir().join(format!("se_2rar5_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let vol0 = [
+            0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00, 0, 0, 0, 0, 0x03, 0x01, 0x00, 0x01,
+        ];
+        let vol1 = [
+            0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00, 0, 0, 0, 0, 0x04, 0x01, 0x00, 0x03,
+            0x01,
+        ];
+
+        fs::write(dir.join("alpha_1.bin"), &vol0).unwrap();
+        fs::write(dir.join("alpha_2.bin"), &vol1).unwrap();
+        fs::write(dir.join("beta_1.bin"), &vol0).unwrap();
+        fs::write(dir.join("beta_2.bin"), &vol1).unwrap();
+
+        let scanned = scan_input_paths(&[dir.clone()]);
+        assert_eq!(scanned.len(), 2);
+        for arc in &scanned {
+            let vg = arc.volume_group.as_ref().expect("each RAR5 set should be grouped");
+            assert_eq!(vg.ordered_paths.len(), 2);
+            assert_eq!(vg.confidence, "high");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

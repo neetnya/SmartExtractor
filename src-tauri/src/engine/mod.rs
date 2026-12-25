@@ -11,7 +11,7 @@ use crate::inspect::tree::{inspect_archive_tree, ArchiveInspection};
 use crate::paths::AppPaths;
 use crate::pipeline::flatten::sanitize_windows_component;
 use crate::scanner::magic::{ArchiveFormat, EmbeddedPayload};
-use crate::scanner::volumes::VolumeGroupInfo;
+use crate::scanner::volumes::{is_winzip_split_zip, VolumeGroupInfo};
 use crate::scanner::ScannedArchive;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -292,9 +292,28 @@ pub fn build_queue_task(
     tools: &ToolStatus,
     default_preset: Option<&FilterPreset>,
 ) -> QueueTask {
+    // 标准 WinZip 分卷 ZIP（.z01..zNN + .zip）的中央目录与 EOCD 位于末卷 `.zip`，预读必须指向末卷
+    let inspect_entry_path: PathBuf = if scanned.format.is_zip() {
+        scanned
+            .volume_group
+            .as_ref()
+            .filter(|vg| !vg.needs_virtual_assembly && vg.ordered_paths.len() > 1)
+            .and_then(|vg| {
+                let pb: Vec<PathBuf> = vg.ordered_paths.iter().map(PathBuf::from).collect();
+                if is_winzip_split_zip(&pb) {
+                    pb.last().cloned()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| scanned.path.clone())
+    } else {
+        scanned.path.clone()
+    };
+
     let payload_tuple = scanned.embedded_payload.map(|p| (p.start, p.end));
     let encoding_detection = if scanned.format.is_zip() {
-        detect_zip_encoding_range(&scanned.path, config.prefer_cp932, payload_tuple)
+        detect_zip_encoding_range(&inspect_entry_path, config.prefer_cp932, payload_tuple)
             .unwrap_or_else(|_| EncodingDetection::default_non_zip())
     } else {
         EncodingDetection::default_non_zip()
@@ -308,7 +327,7 @@ pub fn build_queue_task(
 
     let inspection = if let Some(ep) = scanned.embedded_payload {
         if scanned.format.is_zip() {
-            inspect_embedded_zip_entries(&scanned.path, ep.start, ep.end, &encoding_detection)
+            inspect_embedded_zip_entries(&inspect_entry_path, ep.start, ep.end, &encoding_detection)
                 .unwrap_or_default()
         } else {
             ArchiveInspection::default()
@@ -318,7 +337,7 @@ pub fn build_queue_task(
             tools.sevenzip_path.as_deref().map(Path::new),
             tools.sevenzip_supports_mcp,
             tools.unrar_path.as_deref().map(Path::new),
-            &scanned.path,
+            &inspect_entry_path,
             scanned.format,
             encoding_detection.codepage,
             None,
@@ -331,7 +350,7 @@ pub fn build_queue_task(
                 encoding_detection.comment_preview.as_deref(),
                 None,
                 None,
-                &scanned.path,
+                &inspect_entry_path,
                 None,
             ),
             ..Default::default()

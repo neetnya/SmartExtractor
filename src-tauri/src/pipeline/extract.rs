@@ -614,24 +614,26 @@ fn execute_layer_recursive<'a>(
             }
         }
 
-        // 2. 乱名分卷零拷贝硬链接虚拟重组
+        // 2. 分卷入口解析与乱名分卷零拷贝硬链接虚拟重组（标准命名分卷自动返回 native 入口，含 WinZip 分卷末卷 .zip）
         let volume_guard = if let Some(ref vg) = layer.volume_group {
-            if vg.needs_virtual_assembly && vg.ordered_paths.len() > 1 {
+            if vg.ordered_paths.len() > 1 {
                 let ordered: Vec<PathBuf> = vg.ordered_paths.iter().map(PathBuf::from).collect();
                 match prepare_virtual_volumes(&ordered, layer.format, &vg.fallback_strategy) {
                     Ok(guard) => {
-                        push_log(
-                            app,
-                            logs_store,
-                            "info",
-                            "分卷",
-                            format!(
-                                "虚拟分卷重组成功（方式: {}，共 {} 卷）",
-                                guard.mode_used,
-                                ordered.len()
-                            ),
-                        )
-                        .await;
+                        if guard.mode_used != "native" {
+                            push_log(
+                                app,
+                                logs_store,
+                                "info",
+                                "分卷",
+                                format!(
+                                    "虚拟分卷重组成功（方式: {}，共 {} 卷）",
+                                    guard.mode_used,
+                                    ordered.len()
+                                ),
+                            )
+                            .await;
+                        }
                         Some(guard)
                     }
                     Err(VolumeAssemblyError::HardLinkUnsupported(reason)) => {
