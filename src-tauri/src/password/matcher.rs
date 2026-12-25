@@ -81,10 +81,15 @@ pub fn build_password_chain(
     let mut seen = HashSet::new();
 
     let mut push = |value: String, source: &str, from_book: bool| {
-        let trimmed = value.trim().to_string();
-        if !trimmed.is_empty() && trimmed.len() <= 128 && seen.insert(trimmed.clone()) {
+        // 密码本条目保留首尾空格（部分真实密码含前导/尾随空格），其余启发式线索做 trim
+        let candidate = if from_book {
+            value
+        } else {
+            value.trim().to_string()
+        };
+        if !candidate.is_empty() && candidate.len() <= 128 && seen.insert(candidate.clone()) {
             chain.push(PasswordCandidate {
-                value: trimmed,
+                value: candidate,
                 source_label: source.to_string(),
                 from_book,
             });
@@ -243,6 +248,7 @@ pub async fn verify_password_fast(
     sevenzip_path: Option<&Path>,
     sevenzip_supports_mcp: bool,
     unrar_path: Option<&Path>,
+    prefer_unrar: bool,
     archive_path: &Path,
     format: ArchiveFormat,
     codepage: Option<u32>,
@@ -250,6 +256,13 @@ pub async fn verify_password_fast(
     probe_file: Option<&str>,
     password: &str,
 ) -> VerifyResult {
+    // 若用户强制 RAR 走 UnRAR，则直接优先使用 UnRAR 验证
+    if prefer_unrar && format.is_rar() {
+        if let Some(unrar) = unrar_path {
+            return verify_password_via_unrar(unrar, archive_path, header_encrypted, probe_file, password).await;
+        }
+    }
+
     if let Some(sz) = sevenzip_path {
         let mut cmd = Command::new(sz);
         apply_no_window_tokio(&mut cmd);
@@ -282,7 +295,19 @@ pub async fn verify_password_fast(
         }
 
         match cmd.output().await {
-            Ok(out) if out.status.success() => return VerifyResult::Matched,
+            Ok(out) if out.status.success() => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                // 防止 `7z t archive probe_file` 因编码/路径偏差匹配 0 文件而误返回退出码 0
+                if !header_encrypted
+                    && probe_file.is_some()
+                    && stdout.to_ascii_lowercase().contains("no files to process")
+                {
+                    return VerifyResult::ArchiveBroken(
+                        "单文件试密目标未匹配（请检查编码设置或重新预读）".to_string(),
+                    );
+                }
+                return VerifyResult::Matched;
+            }
             Ok(out) => {
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 let stdout = String::from_utf8_lossy(&out.stdout);
@@ -300,6 +325,19 @@ pub async fn verify_password_fast(
                     || lower.contains("unexpected end of archive")
                     || lower.contains("can not open the file as archive")
                 {
+                    // RAR 遇到旧版 7z 无法打开时，自动回退 UnRAR 验证
+                    if format.is_rar() {
+                        if let Some(unrar) = unrar_path {
+                            return verify_password_via_unrar(
+                                unrar,
+                                archive_path,
+                                header_encrypted,
+                                probe_file,
+                                password,
+                            )
+                            .await;
+                        }
+                    }
                     return VerifyResult::ArchiveBroken(
                         stderr
                             .lines()
@@ -315,57 +353,100 @@ pub async fn verify_password_fast(
                 }
                 return VerifyResult::WrongPassword;
             }
-            Err(e) => return VerifyResult::ArchiveBroken(format!("执行 7z 验证失败: {e}")),
+            Err(e) => {
+                if format.is_rar() {
+                    if let Some(unrar) = unrar_path {
+                        return verify_password_via_unrar(
+                            unrar,
+                            archive_path,
+                            header_encrypted,
+                            probe_file,
+                            password,
+                        )
+                        .await;
+                    }
+                }
+                return VerifyResult::ArchiveBroken(format!("执行 7z 验证失败: {e}"));
+            }
         }
     }
 
     if format.is_rar() {
         if let Some(unrar) = unrar_path {
-            let mut cmd = Command::new(unrar);
-            apply_no_window_tokio(&mut cmd);
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-
-            if header_encrypted {
-                cmd.arg("l")
-                    .arg("-y")
-                    .arg(format!("-p{password}"))
-                    .arg("--")
-                    .arg(archive_path);
-            } else {
-                cmd.arg("t")
-                    .arg("-y")
-                    .arg(format!("-p{password}"))
-                    .arg("--")
-                    .arg(archive_path);
-                if let Some(target_file) = probe_file {
-                    cmd.arg(target_file);
-                }
-            }
-
-            match cmd.output().await {
-                Ok(out) if out.status.success() => return VerifyResult::Matched,
-                Ok(out) => {
-                    let stderr = decode_unrar_console(&out.stderr);
-                    let lower = stderr.to_ascii_lowercase();
-                    if out.status.code() == Some(11)
-                        || lower.contains("password")
-                        || stderr.contains("密码")
-                    {
-                        return VerifyResult::WrongPassword;
-                    }
-                    if lower.contains("cannot find volume") || stderr.contains("缺少") {
-                        return VerifyResult::ArchiveBroken("RAR 缺少分卷".to_string());
-                    }
-                    return VerifyResult::WrongPassword;
-                }
-                Err(e) => return VerifyResult::ArchiveBroken(format!("执行 UnRAR 验证失败: {e}")),
-            }
+            return verify_password_via_unrar(
+                unrar,
+                archive_path,
+                header_encrypted,
+                probe_file,
+                password,
+            )
+            .await;
         }
     }
 
     VerifyResult::ArchiveBroken("未检测到可用解压引擎".to_string())
+}
+
+async fn verify_password_via_unrar(
+    unrar: &Path,
+    archive_path: &Path,
+    header_encrypted: bool,
+    probe_file: Option<&str>,
+    password: &str,
+) -> VerifyResult {
+    let mut cmd = Command::new(unrar);
+    apply_no_window_tokio(&mut cmd);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    if header_encrypted {
+        cmd.arg("l")
+            .arg("-y")
+            .arg(format!("-p{password}"))
+            .arg("--")
+            .arg(archive_path);
+    } else {
+        cmd.arg("t")
+            .arg("-y")
+            .arg(format!("-p{password}"))
+            .arg("--")
+            .arg(archive_path);
+        if let Some(target_file) = probe_file {
+            cmd.arg(target_file);
+        }
+    }
+
+    match cmd.output().await {
+        Ok(out) if out.status.success() => {
+            let stdout = decode_unrar_console(&out.stdout);
+            if !header_encrypted
+                && probe_file.is_some()
+                && (stdout.to_ascii_lowercase().contains("no files to extract")
+                    || stdout.contains("没有可"))
+            {
+                return VerifyResult::ArchiveBroken("UnRAR 单文件试密目标未匹配".to_string());
+            }
+            VerifyResult::Matched
+        }
+        Ok(out) => {
+            let stderr = decode_unrar_console(&out.stderr);
+            let lower = stderr.to_ascii_lowercase();
+            if out.status.code() == Some(11)
+                || lower.contains("incorrect password")
+                || lower.contains("wrong password")
+                || stderr.contains("密码错误")
+                || stderr.contains("错误的密码")
+            {
+                return VerifyResult::WrongPassword;
+            }
+            if lower.contains("cannot find volume") || stderr.contains("缺少") {
+                return VerifyResult::ArchiveBroken("RAR 缺少分卷".to_string());
+            }
+            VerifyResult::WrongPassword
+        }
+        Err(e) => VerifyResult::ArchiveBroken(format!("执行 UnRAR 验证失败: {e}")),
+    }
 }
 
 /// 依次执行分层试密链
@@ -375,6 +456,7 @@ pub async fn run_password_chain<F>(
     sevenzip_path: Option<&Path>,
     sevenzip_supports_mcp: bool,
     unrar_path: Option<&Path>,
+    prefer_unrar: bool,
     archive_path: &Path,
     format: ArchiveFormat,
     codepage: Option<u32>,
@@ -392,6 +474,7 @@ where
             sevenzip_path,
             sevenzip_supports_mcp,
             unrar_path,
+            prefer_unrar,
             archive_path,
             format,
             codepage,

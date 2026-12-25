@@ -118,7 +118,13 @@ pub fn load_presets(paths: &AppPaths) -> Result<Vec<FilterPreset>, String> {
     }
     let content = fs::read_to_string(&paths.presets_file)
         .map_err(|e| format!("读取 presets.json 失败: {e}"))?;
-    let presets: Vec<FilterPreset> = serde_json::from_str(&content).unwrap_or_default();
+    let mut presets: Vec<FilterPreset> = serde_json::from_str(&content).unwrap_or_default();
+    // 兼容旧版 presets.json 中 `"all"` 漏掉 `"junk"` 导致「全部文件」仍静默过滤 .tmp/.bak/.url 的问题
+    if let Some(all_preset) = presets.iter_mut().find(|p| p.id == "all") {
+        if !all_preset.categories.iter().any(|c| c == "junk") {
+            all_preset.categories.push("junk".into());
+        }
+    }
     Ok(presets)
 }
 
@@ -144,6 +150,7 @@ pub fn init_portable_data_files(paths: &AppPaths) -> Result<(), String> {
                     "project".into(),
                     "document".into(),
                     "other".into(),
+                    "junk".into(),
                 ],
                 exclude_patterns: vec![],
             },

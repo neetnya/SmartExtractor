@@ -1,5 +1,6 @@
 use crate::engine::sevenzip::{
-    apply_no_window_std, apply_no_window_tokio, ExtractErrorKind, ExtractOutcome, ProgressUpdate,
+    apply_no_window_std, apply_no_window_tokio, trim_tail_utf8, ExtractErrorKind, ExtractOutcome,
+    ProgressUpdate,
 };
 use chardetng::EncodingDetector;
 use encoding_rs::{GBK, SHIFT_JIS};
@@ -156,9 +157,7 @@ where
                                         });
                                     }
                                 } else if !segment.trim().is_empty() {
-                                    if stdout_tail.len() > 4096 {
-                                        stdout_tail.drain(..2048);
-                                    }
+                                    trim_tail_utf8(&mut stdout_tail, 4096, 2048);
                                     stdout_tail.push_str(segment.trim());
                                     stdout_tail.push('\n');
                                 }
@@ -169,6 +168,20 @@ where
                     }
                 }
                 Err(_) => break,
+            }
+        }
+        if !pending.is_empty() {
+            let segment = decode_unrar_console(&pending);
+            if let Some(pct) = parse_unrar_percent(&segment) {
+                if pct != last_percent {
+                    on_progress(ProgressUpdate {
+                        percent: pct,
+                        current_file: None,
+                    });
+                }
+            } else if !segment.trim().is_empty() {
+                trim_tail_utf8(&mut stdout_tail, 4096, 2048);
+                stdout_tail.push_str(segment.trim());
             }
         }
     }
@@ -186,7 +199,7 @@ where
         Ok(st) => {
             let code = st.code();
             let combined = format!("{}\n{}", stderr_text, stdout_tail);
-            let kind = classify_unrar_error(&combined, code);
+            let kind = classify_unrar_error(&stderr_text, &combined, code);
             let msg = match kind {
                 ExtractErrorKind::WrongPassword => "需要密码或密码错误".to_string(),
                 ExtractErrorKind::CorruptOrMissingVolume => {
@@ -225,19 +238,24 @@ fn parse_unrar_percent(segment: &str) -> Option<u8> {
     Some(caps[1].parse::<u8>().ok()?.min(100))
 }
 
-fn classify_unrar_error(combined: &str, exit_code: Option<i32>) -> ExtractErrorKind {
+fn classify_unrar_error(stderr: &str, combined: &str, exit_code: Option<i32>) -> ExtractErrorKind {
     // UnRAR 退出码 11 为密码错误
     if exit_code == Some(11) {
         return ExtractErrorKind::WrongPassword;
     }
-    let lower = combined.to_ascii_lowercase();
-    if lower.contains("incorrect password")
-        || lower.contains("password")
-        || combined.contains("密码错误")
-        || combined.contains("加密")
+    // 优先在 stderr 匹配明确密码错误短语，避免压缩包内含 `password.txt` / `加密说明.txt` 文件名导致误判
+    let stderr_lower = stderr.to_ascii_lowercase();
+    if stderr_lower.contains("incorrect password")
+        || stderr_lower.contains("wrong password")
+        || stderr_lower.contains("password is incorrect")
+        || stderr_lower.contains("corrupt file or wrong password")
+        || stderr.contains("密码错误")
+        || stderr.contains("错误的密码")
+        || stderr.contains("需要密码")
     {
         return ExtractErrorKind::WrongPassword;
     }
+    let lower = combined.to_ascii_lowercase();
     if lower.contains("checksum error")
         || lower.contains("corrupt")
         || lower.contains("unexpected end")

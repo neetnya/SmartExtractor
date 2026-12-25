@@ -64,9 +64,15 @@ pub fn extract_password_hints(text: &str) -> (Vec<String>, Vec<PasswordHintMatch
         };
 
         if !display_cand.is_empty() && display_cand.len() <= 128 {
-            // 计算在原文中的字节偏移用于前端高亮
-            let highlight_start = val_m.start();
-            let highlight_end = val_m.end();
+            // 计算精确命中词在原文中的 UTF-16 码元区间，供前端 JS `String.slice(start, end)` 无偏差高亮
+            let byte_offset_in_val = val_m
+                .as_str()
+                .find(&display_cand)
+                .unwrap_or(0);
+            let match_byte_start = val_m.start() + byte_offset_in_val;
+            let match_byte_end = match_byte_start + display_cand.len();
+            let highlight_start = utf8_byte_to_utf16_index(text, match_byte_start);
+            let highlight_end = utf8_byte_to_utf16_index(text, match_byte_end);
             hints.push(PasswordHintMatch {
                 candidate: display_cand.clone(),
                 label: label_m.as_str().to_string(),
@@ -126,9 +132,45 @@ fn extract_primary_token(s: &str) -> String {
     strip_wrapping_delimiters(token)
 }
 
+fn utf8_byte_to_utf16_index(text: &str, byte_idx: usize) -> usize {
+    text[..byte_idx.min(text.len())].encode_utf16().count()
+}
+
+/// 将 `7z l -slt` 输出安全拆分为 `(archive_header, entries_body)`，
+/// 严格忽略位于 `Comment = { ... }` 块内部的 `----------` 分隔线。
+pub fn split_7z_slt_header_and_body(slt_output: &str) -> (&str, &str) {
+    let mut in_comment_brace = false;
+    let mut offset = 0usize;
+
+    for raw_line in slt_output.split_inclusive('\n') {
+        let trimmed = raw_line.trim();
+        if !in_comment_brace {
+            if trimmed == "Comment = {" {
+                in_comment_brace = true;
+            } else if trimmed == "Comment =" {
+                // 下一行可能是 `{`
+            } else if trimmed == "{" {
+                // 检查前文是否刚出现 `Comment =`
+                let prefix = slt_output[..offset].trim_end();
+                if prefix.ends_with("Comment =") {
+                    in_comment_brace = true;
+                }
+            } else if trimmed == "----------" {
+                let body_start = offset + raw_line.len();
+                return (&slt_output[..offset], &slt_output[body_start..]);
+            }
+        } else if trimmed == "}" {
+            in_comment_brace = false;
+        }
+        offset += raw_line.len();
+    }
+
+    (slt_output, "")
+}
+
 /// 从 `7z l -slt` 输出的归档头部解析 `Comment = ...` 多行块
 pub fn parse_7z_slt_comment(slt_output: &str) -> Option<String> {
-    let header_part = slt_output.split("----------").next().unwrap_or(slt_output);
+    let (header_part, _) = split_7z_slt_header_and_body(slt_output);
     let mut lines = header_part.lines();
     let mut comment_lines: Vec<String> = Vec::new();
     let mut in_comment = false;
@@ -286,8 +328,18 @@ mod tests {
 
     #[test]
     fn parses_multiline_7z_slt_comment() {
-        let slt = "Path = test.rar\nType = Rar5\nComment =\n{\nLine 1\n密码: 123456\n}\n----------\nPath = a.txt\n";
+        let slt = "Path = test.rar\nType = Rar5\nComment =\n{\nLine 1\n----------\n密码: 123456\n}\nSolid = +\n----------\nPath = a.txt\n";
         let c = parse_7z_slt_comment(slt).unwrap();
-        assert_eq!(c, "Line 1\n密码: 123456");
+        assert_eq!(c, "Line 1\n----------\n密码: 123456");
+    }
+
+    #[test]
+    fn computes_utf16_hint_offsets_for_cjk_text() {
+        let text = "解压密码：alice_2026";
+        let (_, hints) = extract_password_hints(text);
+        assert_eq!(hints.len(), 1);
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        let sliced = String::from_utf16(&utf16[hints[0].start..hints[0].end]).unwrap();
+        assert_eq!(sliced, "alice_2026");
     }
 }

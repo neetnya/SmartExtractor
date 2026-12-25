@@ -1,6 +1,8 @@
 use crate::engine::sevenzip::apply_no_window_std;
 use crate::engine::unrar::decode_unrar_console;
-use crate::inspect::comment::{build_comment_info, parse_7z_slt_comment, CommentInfo};
+use crate::inspect::comment::{
+    build_comment_info, parse_7z_slt_comment, split_7z_slt_header_and_body, CommentInfo,
+};
 use crate::scanner::magic::ArchiveFormat;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -431,6 +433,12 @@ fn inspect_via_7z(
     let (is_solid, entries) = parse_7z_slt_entries(&stdout);
     let file_entries: Vec<&ArchiveEntry> = entries.iter().filter(|e| !e.is_dir).collect();
     let file_count = file_entries.len();
+
+    // 若 7z 执行失败且未解析出任何条目（如旧版 7z 无法打开 RAR5），返回 None 让调用方回退至 UnRAR
+    if !output.status.success() && file_count == 0 {
+        return None;
+    }
+
     let total_uncompressed_size: u64 = file_entries.iter().map(|e| e.size).sum();
     let content_encrypted = file_entries.iter().any(|e| e.encrypted);
     let probe_file = select_probe_file(is_solid, &file_entries);
@@ -593,9 +601,7 @@ fn inspect_rar_via_unrar(
 }
 
 pub fn parse_7z_slt_entries(slt_output: &str) -> (bool, Vec<ArchiveEntry>) {
-    let mut parts = slt_output.splitn(2, "----------");
-    let header = parts.next().unwrap_or("");
-    let body = parts.next().unwrap_or("");
+    let (header, body) = split_7z_slt_header_and_body(slt_output);
 
     let is_solid = header
         .lines()
@@ -629,9 +635,9 @@ pub fn parse_7z_slt_entries(slt_output: &str) -> (bool, Vec<ArchiveEntry>) {
         *cur_block = None;
     };
 
-    for line in body.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+    for raw_line in body.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.trim().is_empty() {
             flush(
                 &mut entries,
                 &mut cur_path,
@@ -642,19 +648,20 @@ pub fn parse_7z_slt_entries(slt_output: &str) -> (bool, Vec<ArchiveEntry>) {
             );
             continue;
         }
-        if let Some(v) = trimmed.strip_prefix("Path = ") {
+        // `Path = ` 严禁做 trim()，保留压缩包内部文件名首尾可能存在的合法空格
+        if let Some(v) = line.strip_prefix("Path = ") {
             cur_path = Some(v.to_string());
-        } else if let Some(v) = trimmed.strip_prefix("Size = ") {
+        } else if let Some(v) = line.trim().strip_prefix("Size = ") {
             cur_size = v.trim().parse::<u64>().unwrap_or(0);
-        } else if let Some(v) = trimmed.strip_prefix("Folder = ") {
+        } else if let Some(v) = line.trim().strip_prefix("Folder = ") {
             cur_dir = v.trim() == "+";
-        } else if let Some(v) = trimmed.strip_prefix("Attributes = ") {
+        } else if let Some(v) = line.trim().strip_prefix("Attributes = ") {
             if v.starts_with('D') {
                 cur_dir = true;
             }
-        } else if let Some(v) = trimmed.strip_prefix("Encrypted = ") {
+        } else if let Some(v) = line.trim().strip_prefix("Encrypted = ") {
             cur_enc = v.trim() == "+";
-        } else if let Some(v) = trimmed.strip_prefix("Block = ") {
+        } else if let Some(v) = line.trim().strip_prefix("Block = ") {
             cur_block = v.trim().parse::<u32>().ok();
         }
     }
@@ -760,5 +767,28 @@ Block = 0
         assert_eq!(bc.segments, vec!["作者名", "2026", "6月", "06.21爱丽丝", "video"]);
         // 智能高亮索引 3 ("06.21爱丽丝") 而跳过末尾通用目录 "video"
         assert_eq!(bc.suggested_indices, vec![3]);
+    }
+
+    #[test]
+    fn parses_7z_slt_with_dashes_in_comment_and_trailing_space_in_path() {
+        let slt = "\
+Path = pack.rar
+Comment =
+{
+----------
+密码: 123
+----------
+}
+Solid = +
+----------
+Path = dir/file with space 
+Folder = -
+Size = 100
+Encrypted = +
+";
+        let (is_solid, entries) = parse_7z_slt_entries(slt);
+        assert!(is_solid);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, "dir/file with space ");
     }
 }

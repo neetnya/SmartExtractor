@@ -163,6 +163,9 @@ where
     // 字节流分块读取 stdout，按 \r / \n / \x08 切分解析实时进度（严禁 BufRead::lines）
     let mut stdout_tail = String::new();
     let mut last_percent: u8 = 0;
+    let mut last_emit = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_millis(100))
+        .unwrap_or_else(std::time::Instant::now);
 
     if let Some(ref mut out) = stdout {
         let mut chunk = [0u8; 1024];
@@ -178,14 +181,21 @@ where
                                 let segment = clean_backspaces(&pending);
                                 pending.clear();
                                 if let Some(upd) = parse_7z_progress_segment(&segment) {
-                                    if upd.percent != last_percent || upd.current_file.is_some() {
+                                    let now = std::time::Instant::now();
+                                    let is_edge = upd.percent == 0 || upd.percent == 100;
+                                    let changed =
+                                        upd.percent != last_percent || upd.current_file.is_some();
+                                    if changed
+                                        && (is_edge
+                                            || upd.percent != last_percent
+                                            || now.duration_since(last_emit).as_millis() >= 60)
+                                    {
                                         last_percent = upd.percent;
+                                        last_emit = now;
                                         on_progress(upd);
                                     }
                                 } else if !segment.trim().is_empty() {
-                                    if stdout_tail.len() > 4096 {
-                                        stdout_tail.drain(..2048);
-                                    }
+                                    trim_tail_utf8(&mut stdout_tail, 4096, 2048);
                                     stdout_tail.push_str(segment.trim());
                                     stdout_tail.push('\n');
                                 }
@@ -203,6 +213,7 @@ where
             if let Some(upd) = parse_7z_progress_segment(&segment) {
                 on_progress(upd);
             } else if !segment.trim().is_empty() {
+                trim_tail_utf8(&mut stdout_tail, 4096, 2048);
                 stdout_tail.push_str(segment.trim());
             }
         }
@@ -236,6 +247,18 @@ where
             engine_used: "7z".to_string(),
         },
     }
+}
+
+/// 按合法 UTF-8 字符边界安全裁剪尾部日志缓冲，严禁按裸字节索引 drain 导致多字节中日文 panic
+pub fn trim_tail_utf8(buf: &mut String, max_bytes: usize, drop_target: usize) {
+    if buf.len() <= max_bytes {
+        return;
+    }
+    let mut cut = drop_target.min(buf.len());
+    while cut < buf.len() && !buf.is_char_boundary(cut) {
+        cut += 1;
+    }
+    buf.drain(..cut);
 }
 
 fn clean_backspaces(raw: &[u8]) -> String {
@@ -346,5 +369,13 @@ mod tests {
             classify_7z_error("ERROR: Headers Error\nUnexpected end of archive"),
             ExtractErrorKind::CorruptOrMissingVolume
         );
+    }
+
+    #[test]
+    fn trims_multibyte_utf8_tail_without_panicking() {
+        let mut s = "中".repeat(2000); // 6000 bytes, every char is 3 bytes (2048 is NOT a char boundary)
+        trim_tail_utf8(&mut s, 4096, 2048);
+        assert!(s.len() < 4096);
+        assert!(s.chars().all(|c| c == '中'));
     }
 }

@@ -1,9 +1,14 @@
 use crate::config::PasswordEntry;
 use crate::paths::{atomic_write_json, AppPaths};
 use std::fs;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
 
-pub fn load_passwords(paths: &AppPaths) -> Result<Vec<PasswordEntry>, String> {
+fn store_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn load_passwords_unlocked(paths: &AppPaths) -> Result<Vec<PasswordEntry>, String> {
     if !paths.passwords_file.exists() {
         return Ok(Vec::new());
     }
@@ -14,71 +19,82 @@ pub fn load_passwords(paths: &AppPaths) -> Result<Vec<PasswordEntry>, String> {
     Ok(entries)
 }
 
+pub fn load_passwords(paths: &AppPaths) -> Result<Vec<PasswordEntry>, String> {
+    let _guard = store_lock().lock().unwrap_or_else(|e| e.into_inner());
+    load_passwords_unlocked(paths)
+}
+
 pub fn save_passwords(paths: &AppPaths, entries: &mut [PasswordEntry]) -> Result<(), String> {
+    let _guard = store_lock().lock().unwrap_or_else(|e| e.into_inner());
     sort_entries(entries);
     atomic_write_json(&paths.passwords_file, &entries)
 }
 
-/// 添加或更新密码（去重）；若已存在则保留历史 hits 并更新非空备注
+/// 添加或更新密码（去重，保留真实密码中的前导/尾随空格）；若已存在则保留历史 hits 并更新非空备注
 pub fn upsert_password(
     paths: &AppPaths,
     password: String,
     note: String,
 ) -> Result<Vec<PasswordEntry>, String> {
-    let pwd = password.trim().to_string();
-    if pwd.is_empty() {
+    if password.is_empty() {
         return Err("密码不能为空".to_string());
     }
-    let mut entries = load_passwords(paths)?;
-    if let Some(existing) = entries.iter_mut().find(|e| e.password == pwd) {
+    let _guard = store_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut entries = load_passwords_unlocked(paths)?;
+    if let Some(existing) = entries.iter_mut().find(|e| e.password == password) {
         if !note.trim().is_empty() {
             existing.note = note.trim().to_string();
         }
     } else {
         entries.push(PasswordEntry {
-            password: pwd,
+            password,
             note: note.trim().to_string(),
             hits: 0,
             last_used: None,
         });
     }
-    save_passwords(paths, &mut entries)?;
+    sort_entries(&mut entries);
+    atomic_write_json(&paths.passwords_file, &entries)?;
     Ok(entries)
 }
 
-/// 记录一次密码命中（累加 hits、更新 last_used；若不存在则按需写入）
+/// 记录一次密码命中（互斥锁保护读-改-写，累加 hits、更新本地时间 last_used；若不存在则按需写入）
 pub fn record_password_hit(
     paths: &AppPaths,
     password: &str,
     note_if_new: &str,
     create_if_missing: bool,
 ) -> Result<Vec<PasswordEntry>, String> {
-    let pwd = password.trim();
-    if pwd.is_empty() {
+    if password.is_empty() {
         return load_passwords(paths);
     }
-    let mut entries = load_passwords(paths)?;
-    let now = now_timestamp_string();
-    if let Some(existing) = entries.iter_mut().find(|e| e.password == pwd) {
+    let _guard = store_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut entries = load_passwords_unlocked(paths)?;
+    let now = now_local_timestamp_string();
+    if let Some(existing) = entries.iter_mut().find(|e| e.password == password) {
         existing.hits = existing.hits.saturating_add(1);
         existing.last_used = Some(now);
-        save_passwords(paths, &mut entries)?;
+        sort_entries(&mut entries);
+        atomic_write_json(&paths.passwords_file, &entries)?;
     } else if create_if_missing {
         entries.push(PasswordEntry {
-            password: pwd.to_string(),
+            password: password.to_string(),
             note: note_if_new.trim().to_string(),
             hits: 1,
             last_used: Some(now),
         });
-        save_passwords(paths, &mut entries)?;
+        sort_entries(&mut entries);
+        atomic_write_json(&paths.passwords_file, &entries)?;
     }
     Ok(entries)
 }
 
 pub fn remove_password(paths: &AppPaths, password: &str) -> Result<Vec<PasswordEntry>, String> {
-    let mut entries = load_passwords(paths)?;
+    let _guard = store_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut entries = load_passwords_unlocked(paths)?;
     entries.retain(|e| e.password != password);
-    save_passwords(paths, &mut entries)?;
+    sort_entries(&mut entries);
+    atomic_write_json(&paths.passwords_file, &entries)?;
     Ok(entries)
 }
 
@@ -87,12 +103,14 @@ pub fn bulk_import_passwords(
     paths: &AppPaths,
     raw_text: &str,
 ) -> Result<(Vec<PasswordEntry>, usize), String> {
-    let mut entries = load_passwords(paths)?;
+    let _guard = store_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut entries = load_passwords_unlocked(paths)?;
     let mut added_count = 0usize;
 
     for raw_line in raw_text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         let (pwd, note) = if let Some((p, n)) = line.split_once('\t') {
@@ -100,7 +118,7 @@ pub fn bulk_import_passwords(
         } else if let Some((p, n)) = line.split_once(" #") {
             (p.trim(), n.trim())
         } else {
-            (line, "")
+            (trimmed, "")
         };
 
         if pwd.is_empty() {
@@ -122,7 +140,8 @@ pub fn bulk_import_passwords(
         }
     }
 
-    save_passwords(paths, &mut entries)?;
+    sort_entries(&mut entries);
+    atomic_write_json(&paths.passwords_file, &entries)?;
     Ok((entries, added_count))
 }
 
@@ -135,21 +154,61 @@ fn sort_entries(entries: &mut [PasswordEntry]) {
     });
 }
 
-fn now_timestamp_string() -> String {
+#[cfg(target_os = "windows")]
+pub fn local_datetime_parts() -> (u16, u16, u16, u16, u16, u16) {
+    #[repr(C)]
+    struct SystemTimeWin {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+    }
+    let mut st = SystemTimeWin {
+        year: 0,
+        month: 0,
+        day_of_week: 0,
+        day: 0,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        milliseconds: 0,
+    };
+    unsafe {
+        GetLocalTime(&mut st);
+    }
+    (st.year, st.month, st.day, st.hour, st.minute, st.second)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn local_datetime_parts() -> (u16, u16, u16, u16, u16, u16) {
+    use std::time::{SystemTime, UNIX_EPOCH};
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    // 简易 UTC/ISO-like 时间戳（不引入额外 chrono 依赖）
     let days = secs / 86_400;
     let rem = secs % 86_400;
-    let hour = rem / 3600;
-    let min = (rem % 3600) / 60;
-    let sec = rem % 60;
+    let hour = (rem / 3600) as u16;
+    let min = ((rem % 3600) / 60) as u16;
+    let sec = (rem % 60) as u16;
     let (year, month, day) = civil_from_days(days as i64);
+    (year as u16, month as u16, day as u16, hour, min, sec)
+}
+
+fn now_local_timestamp_string() -> String {
+    let (year, month, day, hour, min, sec) = local_datetime_parts();
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}")
 }
 
+#[cfg(not(target_os = "windows"))]
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;

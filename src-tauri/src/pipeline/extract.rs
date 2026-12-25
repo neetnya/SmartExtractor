@@ -805,6 +805,7 @@ fn execute_layer_recursive<'a>(
                 has_7z.as_deref(),
                 tools.sevenzip_supports_mcp,
                 has_unrar.as_deref(),
+                config.rar_use_unrar,
                 &effective_path,
                 layer.format,
                 layer.codepage,

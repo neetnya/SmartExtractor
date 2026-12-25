@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::Mutex;
 
@@ -140,15 +140,7 @@ pub async fn push_log(
 }
 
 fn current_hms() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    // 本地东八区显示或系统秒偏移：用标准 +8h 偏移以匹配常见中文桌面习惯（无 chrono 依赖）
-    let local_secs = (secs + 8 * 3600) % 86_400;
-    let h = local_secs / 3600;
-    let m = (local_secs % 3600) / 60;
-    let s = local_secs % 60;
+    let (_year, _month, _day, h, m, s) = crate::password::store::local_datetime_parts();
     format!("{h:02}:{m:02}:{s:02}")
 }
 
