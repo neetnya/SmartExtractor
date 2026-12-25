@@ -34,6 +34,8 @@ export const VolumeReorderModal: React.FC<VolumeReorderModalProps> = ({
   const [fallbackStrategy, setFallbackStrategy] = useState<string>("auto");
   const [dragIndex, setDragIndex] = useState<number | null>(null);
 
+  const taskId = task?.id ?? null;
+
   useEffect(() => {
     if (!task) return;
     const initial =
@@ -43,10 +45,29 @@ export const VolumeReorderModal: React.FC<VolumeReorderModalProps> = ({
     setItems(initial);
     setFallbackStrategy(task.volumeGroup?.fallbackStrategy ?? "auto");
 
+    let cancelled = false;
     invoke<string[]>("list_sibling_files", { taskPath: task.path })
-      .then((list) => setSiblings(list))
-      .catch(() => setSiblings([]));
-  }, [task]);
+      .then((list) => {
+        if (!cancelled) setSiblings(list);
+      })
+      .catch(() => {
+        if (!cancelled) setSiblings([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // 仅在打开或切换目标任务时初始化，避免后台任务状态刷新重置用户拖拽中的排序
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [taskId]);
+
+  useEffect(() => {
+    if (!taskId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [taskId, onClose]);
 
   if (!task) return null;
 
@@ -76,8 +97,14 @@ export const VolumeReorderModal: React.FC<VolumeReorderModalProps> = ({
   const availableSiblings = siblings.filter((s) => !items.includes(s));
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
-      <div className="flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-700/80 bg-slate-900 shadow-2xl">
+    <div
+      onClick={onClose}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-700/80 bg-slate-900 shadow-2xl"
+      >
         {/* 标题栏 */}
         <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
           <div className="flex items-center gap-2">

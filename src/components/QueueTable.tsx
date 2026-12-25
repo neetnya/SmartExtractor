@@ -206,7 +206,13 @@ export const QueueTable: React.FC<QueueTableProps> = ({
                     <form
                       onSubmit={(e) => {
                         e.preventDefault();
+                        if (pwdValue.length === 0) return;
                         onSubmitPassword(task.id, pwdValue);
+                        setPwdDrafts((prev) => {
+                          const next = { ...prev };
+                          delete next[task.id];
+                          return next;
+                        });
                       }}
                       onClick={(e) => e.stopPropagation()}
                       className="mt-2 flex items-center gap-1.5"
@@ -315,7 +321,15 @@ export const QueueTable: React.FC<QueueTableProps> = ({
                       type="button"
                       title="从队列移除"
                       disabled={isBusy}
-                      onClick={() => onRemoveTask(task.id)}
+                      onClick={() => {
+                        setPwdDrafts((prev) => {
+                          if (!(task.id in prev)) return prev;
+                          const next = { ...prev };
+                          delete next[task.id];
+                          return next;
+                        });
+                        onRemoveTask(task.id);
+                      }}
                       className="rounded p-1.5 text-slate-500 transition hover:bg-rose-500/15 hover:text-rose-400 disabled:cursor-not-allowed disabled:opacity-30"
                     >
                       <Trash2 className="h-3.5 w-3.5" />

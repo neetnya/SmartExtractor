@@ -19,7 +19,8 @@ export const LogDrawer: React.FC<LogDrawerProps> = ({
 }) => {
   const [levelFilter, setLevelFilter] = useState<string>("all");
   const [keyword, setKeyword] = useState("");
-  const endRef = useRef<HTMLDivElement>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const isAtBottomRef = useRef(true);
 
   const filtered = useMemo(() => {
     const kw = keyword.trim().toLowerCase();
@@ -36,11 +37,23 @@ export const LogDrawer: React.FC<LogDrawerProps> = ({
     });
   }, [logs, levelFilter, keyword]);
 
+  const lastLogId = filtered.length > 0 ? filtered[filtered.length - 1].id : "";
+
   useEffect(() => {
     if (open) {
-      endRef.current?.scrollIntoView({ behavior: "smooth" });
+      isAtBottomRef.current = true;
+      const el = containerRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
     }
-  }, [open, filtered.length]);
+  }, [open]);
+
+  // 依赖最后一条日志 ID（避免达到 500 条上限后长度不变导致停滚），且仅在贴近底部时自动滚动不打断回看
+  useEffect(() => {
+    if (open && isAtBottomRef.current) {
+      const el = containerRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    }
+  }, [open, lastLogId]);
 
   if (!open) return null;
 
@@ -124,7 +137,12 @@ export const LogDrawer: React.FC<LogDrawerProps> = ({
       </div>
 
       <div
+        ref={containerRef}
         data-selectable="true"
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          isAtBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 28;
+        }}
         className="flex-1 overflow-y-auto px-4 py-2 font-mono text-[11px] leading-relaxed"
       >
         {filtered.length === 0 ? (
@@ -165,7 +183,6 @@ export const LogDrawer: React.FC<LogDrawerProps> = ({
             </div>
           ))
         )}
-        <div ref={endRef} />
       </div>
     </section>
   );

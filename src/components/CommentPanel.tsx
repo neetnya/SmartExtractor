@@ -12,7 +12,7 @@ import {
   Play,
   RefreshCw,
 } from "lucide-react";
-import { FilterPreset, QueueTask } from "../types";
+import { FilterPreset, PasswordHintMatch, QueueTask } from "../types";
 import { BreadcrumbNamer } from "./BreadcrumbNamer";
 import { formatBytes } from "./QueueTable";
 import { WizTreeFilter } from "./WizTreeFilter";
@@ -78,7 +78,7 @@ export const CommentPanel: React.FC<CommentPanelProps> = ({
   const commentText = insp.comment.text || enc.commentPreview;
   const candidates = insp.comment.passwordCandidates;
   const hasCustomFilter =
-    task.activePresetId !== "all" || task.flattenOutput || Boolean(task.customOutputName);
+    task.activePresetId !== "all" || task.flattenOutput || task.customOutputNameIsManual;
 
   return (
     <aside className="flex h-full w-96 shrink-0 flex-col border-l border-slate-800/80 bg-slate-900/35 text-xs">
@@ -311,7 +311,11 @@ export const CommentPanel: React.FC<CommentPanelProps> = ({
                 className="mt-2 min-h-[110px] flex-1 whitespace-pre-wrap break-words rounded-xl border border-slate-800 bg-slate-950/70 p-3 font-mono text-[11px] leading-relaxed text-slate-300"
               >
                 {commentText ? (
-                  <HighlightedComment text={commentText} candidates={candidates} />
+                  <HighlightedComment
+                    text={commentText}
+                    hints={insp.comment.text === commentText ? insp.comment.hints : []}
+                    candidates={candidates}
+                  />
                 ) : (
                   <span className="text-slate-600">
                     {insp.headerEncrypted ? "加密头解锁后将自动读取注释" : "暂无注释"}
@@ -370,13 +374,53 @@ export const CommentPanel: React.FC<CommentPanelProps> = ({
   );
 };
 
-const HighlightedComment: React.FC<{ text: string; candidates: string[] }> = ({
-  text,
-  candidates,
-}) => {
+const HighlightedComment: React.FC<{
+  text: string;
+  hints: PasswordHintMatch[];
+  candidates: string[];
+}> = ({ text, hints, candidates }) => {
+  // 优先使用后端返回的精确 UTF-16 命中区间，避免 `"1"` / `"a"` 等短密码把整段注释误标黄
+  const validRanges = hints
+    .filter((h) => h.start >= 0 && h.end > h.start && h.end <= text.length)
+    .sort((a, b) => a.start - b.start);
+
+  if (validRanges.length > 0) {
+    const merged: Array<{ start: number; end: number }> = [];
+    for (const r of validRanges) {
+      const prev = merged[merged.length - 1];
+      if (!prev || r.start >= prev.end) {
+        merged.push({ start: r.start, end: r.end });
+      } else if (r.end > prev.end) {
+        prev.end = r.end;
+      }
+    }
+    const nodes: React.ReactNode[] = [];
+    let cursor = 0;
+    merged.forEach((r, idx) => {
+      if (r.start > cursor) {
+        nodes.push(
+          <React.Fragment key={`t-${idx}`}>{text.slice(cursor, r.start)}</React.Fragment>
+        );
+      }
+      nodes.push(
+        <mark
+          key={`m-${idx}`}
+          className="rounded bg-amber-400/25 px-1 py-0.5 text-amber-200 ring-1 ring-amber-400/40"
+        >
+          {text.slice(r.start, r.end)}
+        </mark>
+      );
+      cursor = r.end;
+    });
+    if (cursor < text.length) {
+      nodes.push(<React.Fragment key="tail">{text.slice(cursor)}</React.Fragment>);
+    }
+    return <>{nodes}</>;
+  }
+
   if (candidates.length === 0) return <>{text}</>;
   const escaped = candidates
-    .filter((c) => c.length > 0)
+    .filter((c) => c.length >= 2)
     .sort((a, b) => b.length - a.length)
     .map((c) => c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
   if (escaped.length === 0) return <>{text}</>;

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -19,6 +19,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Scissors,
   Settings2,
   SlidersHorizontal,
   Terminal,
@@ -61,11 +62,33 @@ export function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const configRef = useRef<AppConfig | null>(null);
+  const configSaveTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    configRef.current = config;
+  }, [config]);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      if (configSaveTimerRef.current !== null) {
+        window.clearTimeout(configSaveTimerRef.current);
+      }
+    };
+  }, []);
 
   const showToast = useCallback((msg: string) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
     setToast(msg);
-    window.setTimeout(() => {
-      setToast((prev) => (prev === msg ? null : prev));
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
+      setToast(null);
     }, 2800);
   }, []);
 
@@ -93,7 +116,7 @@ export function App() {
     [showToast]
   );
 
-  // 初始化引导数据
+  // 初始化引导数据（同时消费冷启动 CLI 传入的路径，避免 600ms 定时竞态丢包）
   useEffect(() => {
     invoke<BootstrapPayload>("get_bootstrap")
       .then((payload) => {
@@ -104,9 +127,12 @@ export function App() {
         setPasswords(payload.passwords);
         setPresets(payload.presets);
         setLogs(payload.logs);
+        if (payload.pendingCliPaths && payload.pendingCliPaths.length > 0) {
+          void addPaths(payload.pendingCliPaths);
+        }
       })
       .catch((err) => showToast(`初始化失败: ${String(err)}`));
-  }, [showToast]);
+  }, [addPaths, showToast]);
 
   // 监听后端实时进度、任务元数据更新、密码本与运行日志流
   useEffect(() => {
@@ -120,7 +146,10 @@ export function App() {
                 status: p.status,
                 progress: p.progress,
                 speedBps: p.speedBps,
-                currentFile: p.currentFile ?? item.currentFile,
+                currentFile:
+                  p.status === "extracting"
+                    ? (p.currentFile ?? item.currentFile)
+                    : null,
                 engineUsed: p.engineUsed ?? item.engineUsed,
                 outputDir: p.outputDir ?? item.outputDir,
                 passwordSource: p.passwordSource ?? item.passwordSource,
@@ -187,12 +216,43 @@ export function App() {
         target &&
         (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)
       ) {
+        const isEditable = !target.readOnly && !target.disabled;
         const hasSelection =
           target.selectionStart !== null &&
           target.selectionEnd !== null &&
           target.selectionEnd > target.selectionStart;
 
+        const replaceSelection = (replacement: string) => {
+          const start = target.selectionStart ?? target.value.length;
+          const end = target.selectionEnd ?? target.value.length;
+          const next = target.value.slice(0, start) + replacement + target.value.slice(end);
+          const nativeSetter = Object.getOwnPropertyDescriptor(
+            target instanceof HTMLTextAreaElement
+              ? HTMLTextAreaElement.prototype
+              : HTMLInputElement.prototype,
+            "value"
+          )?.set;
+          nativeSetter?.call(target, next);
+          target.dispatchEvent(new Event("input", { bubbles: true }));
+          target.setSelectionRange(start + replacement.length, start + replacement.length);
+        };
+
         const items: ContextMenuItem[] = [
+          {
+            id: "cut",
+            label: "剪切",
+            icon: <Scissors className="h-3.5 w-3.5" />,
+            shortcut: "Ctrl+X",
+            disabled: !hasSelection || !isEditable,
+            onClick: () => {
+              const selected = target.value.slice(
+                target.selectionStart ?? 0,
+                target.selectionEnd ?? 0
+              );
+              void navigator.clipboard.writeText(selected);
+              replaceSelection("");
+            },
+          },
           {
             id: "copy",
             label: "复制",
@@ -212,22 +272,11 @@ export function App() {
             label: "粘贴",
             icon: <Clipboard className="h-3.5 w-3.5" />,
             shortcut: "Ctrl+V",
+            disabled: !isEditable,
             onClick: async () => {
               try {
                 const text = await navigator.clipboard.readText();
-                const start = target.selectionStart ?? target.value.length;
-                const end = target.selectionEnd ?? target.value.length;
-                const next =
-                  target.value.slice(0, start) + text + target.value.slice(end);
-                const nativeSetter = Object.getOwnPropertyDescriptor(
-                  target instanceof HTMLTextAreaElement
-                    ? HTMLTextAreaElement.prototype
-                    : HTMLInputElement.prototype,
-                  "value"
-                )?.set;
-                nativeSetter?.call(target, next);
-                target.dispatchEvent(new Event("input", { bubbles: true }));
-                target.setSelectionRange(start + text.length, start + text.length);
+                replaceSelection(text);
               } catch {
                 showToast("读取剪贴板失败");
               }
@@ -254,18 +303,33 @@ export function App() {
   }, [showToast]);
 
   const patchConfig = useCallback(
-    async (partial: Partial<AppConfig>) => {
-      if (!config) return;
-      const next = { ...config, ...partial };
+    (partial: Partial<AppConfig>) => {
+      const base = configRef.current;
+      if (!base) return;
+      const next = { ...base, ...partial };
+      configRef.current = next;
       setConfig(next);
-      try {
-        const saved = await invoke<AppConfig>("update_config", { newConfig: next });
-        setConfig(saved);
-      } catch (err) {
-        showToast(`保存配置失败: ${String(err)}`);
+
+      // 合并短时间内的连续配置变更（如拖动并发/深度滑块），避免并发写 config.json
+      if (configSaveTimerRef.current !== null) {
+        window.clearTimeout(configSaveTimerRef.current);
       }
+      configSaveTimerRef.current = window.setTimeout(() => {
+        configSaveTimerRef.current = null;
+        const latest = configRef.current;
+        if (!latest) return;
+        invoke<AppConfig>("update_config", { newConfig: latest })
+          .then((saved) => {
+            // 仅当期间未再产生新修改时才回写，防止慢响应覆盖最新拖动值
+            if (configRef.current === latest) {
+              configRef.current = saved;
+              setConfig(saved);
+            }
+          })
+          .catch((err) => showToast(`保存配置失败: ${String(err)}`));
+      }, 160);
     },
-    [config, showToast]
+    [showToast]
   );
 
   const applyGlobalBatch = useCallback(
@@ -314,7 +378,7 @@ export function App() {
   const handlePickCustomOutput = useCallback(async () => {
     const selected = await open({ multiple: false, directory: true });
     if (typeof selected === "string") {
-      await patchConfig({ outputMode: "custom_dir", customOutputDir: selected });
+      patchConfig({ outputMode: "custom_dir", customOutputDir: selected });
     }
   }, [patchConfig]);
 
@@ -682,12 +746,14 @@ export function App() {
   const stats = useMemo(() => {
     const done = tasks.filter((t) => t.status === "done").length;
     const running = tasks.filter(
-      (t) => t.status === "extracting" || t.status === "probing_password"
+      (t) =>
+        t.status === "queued" ||
+        t.status === "extracting" ||
+        t.status === "probing_password"
     ).length;
     const pending = tasks.filter((t) =>
       [
         "pending",
-        "queued",
         "password_required",
         "volume_fallback_required",
         "error",
@@ -952,10 +1018,10 @@ export function App() {
                 <input
                   type="range"
                   min={1}
-                  max={6}
+                  max={8}
                   value={config.concurrency}
                   onChange={(e) =>
-                    void patchConfig({ concurrency: Number(e.target.value) })
+                    patchConfig({ concurrency: Number(e.target.value) })
                   }
                   className="w-20 accent-indigo-500"
                 />
@@ -1015,10 +1081,10 @@ export function App() {
                 <input
                   type="range"
                   min={1}
-                  max={5}
+                  max={8}
                   value={config.maxNestedDepth}
                   onChange={(e) =>
-                    void patchConfig({ maxNestedDepth: Number(e.target.value) })
+                    patchConfig({ maxNestedDepth: Number(e.target.value) })
                   }
                   className="w-20 accent-indigo-500"
                 />

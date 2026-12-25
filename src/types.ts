@@ -128,15 +128,22 @@ export type TaskStatus =
   | "done"
   | "error";
 
+export interface EmbeddedPayload {
+  start: number;
+  end: number;
+}
+
 export interface QueueTask {
   id: string;
   path: string;
   fileName: string;
   parentDir: string;
+  sourceRoot: string;
   fileSize: number;
   format: string;
   formatLabel: string;
   badge: string | null;
+  embeddedPayload: EmbeddedPayload | null;
   companionVolumes: string[];
   volumeGroup: VolumeGroupInfo | null;
   suspectedSliceCount: number;
@@ -152,6 +159,7 @@ export interface QueueTask {
   activePresetId: string;
   flattenOutput: boolean;
   customOutputName: string | null;
+  customOutputNameIsManual: boolean;
   innerArchivesDetected: string[];
   password: string | null;
   passwordSource: string | null;
@@ -180,4 +188,5 @@ export interface BootstrapPayload {
   passwords: PasswordEntry[];
   presets: FilterPreset[];
   logs: AppLogEntry[];
+  pendingCliPaths: string[];
 }
